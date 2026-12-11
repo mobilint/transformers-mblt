@@ -35,6 +35,7 @@ _ARCHITECTURES: tuple[str, ...] = (
     "qwen2_eagle3",
     "qwen3_eagle3",
     "exaone_eagle3",
+    "qwen3_5_dflash",
     "qwen3_moe",
 )
 _MODULE_KINDS: tuple[str, ...] = ("configuration", "modeling", "processing")

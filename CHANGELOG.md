@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- DFlash speculative decoding for Qwen3.5 (`mobilint-qwen3_5-dflash`): `MobilintQwen3_5DFlashForCausalLM` pairs a
+  Qwen3.5 target MXQ with a DFlash block-draft MXQ. The draft proposes 15 tokens per call from eight target layers'
+  outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length, so
+  `generate` returns exactly the target's greedy output (batch size 1). `last_dflash_stats` reports the rounds and
+  tokens per round. `scripts/build_dflash_hf_package.py` assembles the Hub folder from a compiled package and the
+  upstream target and draft snapshots.
+
 ## 0.8.0
 
 ### Added

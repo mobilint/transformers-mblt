@@ -635,6 +635,46 @@ weights, the tokenizer files, the proxy and the model card (measured sections fr
 `core_mode: single`. The card's licence comes from the snapshot's model card, or `--license`. The output folder
 must be empty, so no file of an earlier build is uploaded with it.
 
+### DFlash speculative decoding (Qwen3.5)
+
+`MobilintQwen3_5DFlashForCausalLM` (`model_type` `mobilint-qwen3_5-dflash`, `AutoModelForCausalLM`) pairs a Qwen3.5
+target MXQ with a [DFlash](https://github.com/z-lab/dflash) block-draft MXQ. Each round the draft fills
+`dflash_block_size - 1` (15) mask slots after the last committed token in a single call, from the outputs of the
+target layers `dflash_target_layer_ids`; the target checks them in one call, keeps the matching prefix plus its own
+next token, and, since Qwen3.5 mixes attention with Gated DeltaNet layers, replays its recurrent state to the kept
+length through the target MXQ's second entry point. The output is exactly the target's greedy output.
+
+```python
+import transformers_mblt
+from transformers import AutoModelForCausalLM, AutoTokenizer
+
+transformers_mblt.register()
+path = "<release folder or repository id>"
+tokenizer = AutoTokenizer.from_pretrained(path)
+model = AutoModelForCausalLM.from_pretrained(path)
+text = tokenizer.apply_chat_template(
+    [{"role": "user", "content": "..."}], tokenize=False, add_generation_prompt=True, enable_thinking=False
+)
+input_ids = tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids
+output = model.generate(input_ids, max_new_tokens=128)
+print(tokenizer.decode(output[0, input_ids.shape[1]:], skip_special_tokens=True))
+print(model.last_dflash_stats)  # rounds, accept_length, prefill_s, decode_tokens_per_s, ...
+```
+
+`generate` is greedy with batch size 1 and no padding. `do_sample=True`, `num_beams > 1`, `assistant_model`, custom
+`logits_processor` or `stopping_criteria`, and `negative_prompt_ids` raise `NotImplementedError`; other unknown
+keyword arguments are ignored with a warning. A `streamer` receives every round's committed tokens. Prompt plus
+`max_new_tokens` plus one block must fit `npu_max_cache` (4,093 for the 9B build). The target and draft backends use
+the EAGLE-3 `base_` and `draft_` prefixes (`base_core_mode`, `draft_dev_no`, ...); unprefixed NPU keyword arguments
+apply to both.
+
+The token embeddings run on the host from `model.safetensors`: `dflash_target_model.embed_tokens.weight` holds
+`embed_tokens @ R`, the rotation folded into the quantized target, in float32, and
+`dflash_draft_model.embed_tokens.weight` holds the upstream `embed_tokens` in bfloat16, which widens exactly.
+`scripts/build_dflash_hf_package.py` assembles the Hub folder from a compiled package (`model_config.json`, both MXQs
+and embedding tables) and local snapshots of the upstream target and draft: the config, the embeddings, the
+tokenizer files, the proxy and the license. The output folder must be empty.
+
 ## Host-Side Sampling
 
 With `do_sample=True` and both `top_k` and `top_p` set (Qwen3 ships `temperature=0.6, top_k=20, top_p=0.95`),

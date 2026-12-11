@@ -250,6 +250,17 @@ description: >-
   `drafts + 1` (the forced base root token per step). Use `tokens_per_step` when comparing to
   paper-style acceptance numbers.
 
+## DFlash Workflow
+
+- `models/qwen3_5_dflash/` (`MobilintQwen3_5DFlashConfig` / `MobilintQwen3_5DFlashForCausalLM`) wires
+  `utils/dflash/dflash_utils.py::MobilintDFlashTargetModel` (`base_` backend) and `MobilintDFlashDraftModel`
+  (`draft_` backend) under `MobilintDFlashConfigMixin`; the loop is `utils/dflash/decoding.py::dflash_generate`,
+  which only needs the small target/draft protocols, so tests drive it with host fakes.
+- The output must stay exactly the target's greedy output: keep the accepted prefix + target token rule, the EOS cut
+  inside a round, and the recurrent-state `replay` whenever fewer tokens are kept than were verified.
+- The target embedding table is `embed_tokens @ R` in float32; never cast it to a 16-bit type. Releases keep
+  `"torch_dtype": "float32"` in `config.json` so loading does not narrow it. The draft table may be bfloat16.
+
 ## Validate Proportionately
 
 - Start with the narrowest test file or documented `-k` selection and use `-x` while iterating.

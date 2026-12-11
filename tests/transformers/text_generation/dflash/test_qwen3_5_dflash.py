@@ -1,0 +1,294 @@
+"""Hardware-free tests for Mobilint Qwen3.5 DFlash: config plumbing, the decoding loop, and loading."""
+
+from __future__ import annotations
+
+import numpy as np
+import pytest
+import torch
+from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+
+from transformers_mblt._npu import MobilintNPUBackend
+from transformers_mblt.models.qwen3_5_dflash.configuration_qwen3_5_dflash import MobilintQwen3_5DFlashConfig
+from transformers_mblt.utils.dflash.decoding import accepted_prefix, dflash_generate
+
+VOCAB, BLOCK = 50, 4
+
+
+def _next_token(token: int) -> int:
+    """The toy target's greedy rule: the next token depends on the previous one only."""
+    return (token * 7 + 3) % VOCAB
+
+
+def _greedy(prompt: list[int], count: int, eos: set[int]) -> list[int]:
+    out = [_next_token(prompt[-1])]
+    while len(out) < count and out[-1] not in eos:
+        out.append(_next_token(out[-1]))
+    return out
+
+
+class FakeTarget:
+    max_sequence = 8
+
+    def __init__(self) -> None:
+        self.cache_tokens: list[int] = []
+        self.replays: list[tuple[int, int]] = []
+
+    def reset(self) -> None:
+        self.cache_tokens = []
+
+    def forward(self, tokens, cache, features_out=None):
+        assert cache == len(self.cache_tokens), "the target must run right after its committed tokens"
+        self.cache_tokens += list(tokens)
+        predictions = np.array([_next_token(t) for t in tokens])
+        features = np.asarray(tokens, dtype=np.float32)[:, None].repeat(2, axis=1)
+        if features_out is not None:
+            features_out[...] = features
+            features = features_out
+        return predictions, features
+
+    def replay(self, kept, cache):
+        self.replays.append((kept, cache))
+        del self.cache_tokens[cache + kept :]
+
+
+class FakeDraft:
+    """Proposes the right continuation but corrupts the proposals at ``wrong_at`` positions of each block."""
+
+    max_context = 64
+
+    def __init__(self, wrong_at: set[int]) -> None:
+        self.wrong_at = wrong_at
+
+    def context_rows(self, count):
+        return np.empty((count, 2), np.float32)
+
+    def propose(self, features, anchor, start):
+        proposals, token = [], anchor
+        for i in range(BLOCK - 1):
+            token = _next_token(token)
+            proposals.append((token + 1) % VOCAB if i in self.wrong_at else token)
+        return np.array(proposals)
+
+
+@pytest.mark.parametrize("wrong_at", [set(), {0}, {1}, {2}])
+def test_dflash_generate_returns_the_target_greedy_output(wrong_at: set[int]) -> None:
+    prompt = [1, 2, 3]
+    target = FakeTarget()
+    generation = dflash_generate(
+        target, FakeDraft(wrong_at), prompt, 20, eos_token_ids=[], block_size=BLOCK, max_cache=100
+    )
+
+    assert generation.tokens == _greedy(prompt, 20, set())
+    expected_kept = min(wrong_at) + 1 if wrong_at else BLOCK
+    assert all(r["kept"] == expected_kept for r in generation.rounds[:-1])
+    # Every round that keeps fewer tokens than it verified replays the target's recurrent state.
+    assert len(target.replays) == sum(r["kept"] < BLOCK for r in generation.rounds)
+    # The target holds the prompt and every committed token but the last, which anchors the next round.
+    assert target.cache_tokens == prompt + generation.tokens[:-1]
+
+
+def test_dflash_generate_stops_at_eos_inside_a_round() -> None:
+    full = _greedy([1], 30, set())
+    generation = dflash_generate(
+        FakeTarget(), FakeDraft(set()), [1], 30, eos_token_ids=[full[5]], block_size=BLOCK, max_cache=100
+    )
+    assert generation.tokens == full[: full.index(full[5]) + 1]
+
+
+def test_dflash_generate_honors_max_new_tokens_and_streams() -> None:
+    streamed: list[int] = []
+    generation = dflash_generate(
+        FakeTarget(),
+        FakeDraft(set()),
+        [4],
+        6,
+        eos_token_ids=[],
+        block_size=BLOCK,
+        max_cache=100,
+        on_tokens=streamed.extend,
+    )
+    assert generation.tokens == _greedy([4], 6, set())
+    assert streamed == generation.tokens
+
+
+def test_dflash_generate_rejects_prompts_beyond_the_compiled_cache() -> None:
+    with pytest.raises(ValueError, match="compiled cache"):
+        dflash_generate(FakeTarget(), FakeDraft(set()), [1] * 90, 8, eos_token_ids=[], block_size=BLOCK, max_cache=100)
+
+
+def test_accepted_prefix() -> None:
+    assert accepted_prefix([1, 2, 3], [1, 2, 3, 9]) == 3
+    assert accepted_prefix([1, 5, 3], [1, 2, 3, 9]) == 1
+    assert accepted_prefix([4, 2, 3], [1, 2, 3, 9]) == 0
+
+
+def _tiny_config(**kwargs) -> MobilintQwen3_5DFlashConfig:
+    return MobilintQwen3_5DFlashConfig(
+        vocab_size=VOCAB,
+        hidden_size=8,
+        dflash_block_size=BLOCK,
+        dflash_target_layer_ids=[1, 3],
+        base_mxq_path="target.mxq",
+        draft_mxq_path="draft.mxq",
+        draft_config={
+            "vocab_size": VOCAB,
+            "hidden_size": 8,
+            "num_hidden_layers": 1,
+            "dflash_config": {"block_size": BLOCK},
+        },
+        **kwargs,
+    )
+
+
+def test_config_roundtrip_preserves_dflash_draft_and_backend_fields() -> None:
+    config = _tiny_config(base_core_mode="global8", draft_core_mode="global8", npu_max_cache=200)
+    serialized = config.to_dict()
+    restored = MobilintQwen3_5DFlashConfig(**serialized)
+
+    assert "base_npu_backend" not in serialized
+    assert restored.model_type == "mobilint-qwen3_5-dflash"
+    assert restored.base_mxq_path == "target.mxq"
+    assert restored.draft_mxq_path == "draft.mxq"
+    assert restored.base_core_mode == "global8"
+    assert restored.draft_core_mode == "global8"
+    assert restored.dflash_target_layer_ids == [1, 3]
+    assert restored.npu_max_cache == 200
+    assert isinstance(restored.draft_config, Qwen3Config)
+    assert restored.draft_config.dflash_config == {"block_size": BLOCK}
+
+
+def test_unprefixed_npu_kwargs_apply_to_both_backends() -> None:
+    config = _tiny_config(core_mode="single", target_cores=["0:0:1"])
+    assert config.base_core_mode == "single"
+    assert config.draft_core_mode == "single"
+    assert config.base_target_cores == ["0:0:1"]
+    assert config.draft_target_cores == ["0:0:1"]
+    config.draft_max_batch_size = 0
+    assert config.draft_max_batch_size == 1
+
+
+@pytest.fixture
+def no_npu(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(MobilintNPUBackend, "create", lambda self: None)
+    monkeypatch.setattr(MobilintNPUBackend, "launch", lambda self: None)
+    from transformers_mblt.utils.dflash import dflash_utils
+
+    monkeypatch.setattr(dflash_utils.MobilintDFlashTargetModel, "_bind_mxq", lambda self: None)
+    monkeypatch.setattr(dflash_utils.MobilintDFlashDraftModel, "_bind_mxq", lambda self: None)
+
+
+def test_save_and_load_keep_the_embedding_tables_exact(tmp_path, no_npu) -> None:
+    from safetensors.torch import save_file
+    from transformers import AutoModelForCausalLM
+
+    import transformers_mblt
+
+    transformers_mblt.register()
+    _tiny_config(torch_dtype="float32").save_pretrained(tmp_path)
+    target = torch.randn(VOCAB, 8, dtype=torch.float32) * 1e-3 + 1.0
+    draft = torch.randn(VOCAB, 8).to(torch.bfloat16)
+    save_file(
+        {"dflash_target_model.embed_tokens.weight": target, "dflash_draft_model.embed_tokens.weight": draft},
+        str(tmp_path / "model.safetensors"),
+        metadata={"format": "pt"},
+    )
+
+    model = AutoModelForCausalLM.from_pretrained(tmp_path)
+
+    assert type(model).__name__ == "MobilintQwen3_5DFlashForCausalLM"
+    assert model.dflash_target_model.embed_tokens.weight.dtype == torch.float32
+    assert torch.equal(model.dflash_target_model.embed_tokens.weight, target)
+    assert torch.equal(model.dflash_draft_model.embed_tokens.weight.to(torch.float32), draft.to(torch.float32))
+
+    with pytest.raises(NotImplementedError, match="greedy"):
+        model.generate(torch.tensor([[1, 2]]), do_sample=True)
+    with pytest.raises(NotImplementedError, match="batch size 1"):
+        model.generate(torch.tensor([[1, 2], [3, 4]]))
+    with pytest.raises(NotImplementedError, match="assistant_model"):
+        model.generate(torch.tensor([[1, 2]]), assistant_model=object())
+
+
+class FakeMxq:
+    """Records calls and returns deterministic outputs: logits peak at (row token + 1), hidden rows echo the input."""
+
+    def __init__(self, vocab: int, hidden: int, layers: int) -> None:
+        self.vocab, self.hidden, self.layers = vocab, hidden, layers
+        self.npu_calls: list[tuple[list[np.ndarray], int]] = []
+        self.infer_calls: list[tuple[list[np.ndarray], int]] = []
+
+    def acquire_input_npu_data(self, shape, index, _):
+        return np.zeros(shape, np.float32)
+
+    def acquire_output_npu_data(self, shape, index, _, *dtype):
+        return np.zeros(shape, np.int8 if dtype else np.float32)
+
+    def infer_npu_data(self, sources, sinks, cache_size):
+        self.npu_calls.append(([s.copy() for s in sources], cache_size))
+        rows = sources[0][0, :, 0].astype(int)  # the fake embedding table stores the token id in column 0
+        logits = sinks[0].reshape(-1, self.vocab)
+        logits[...] = 0
+        for i, token in enumerate(rows[len(rows) - len(logits) :]):
+            logits[i, (token + 1) % self.vocab] = 1
+        for sink in sinks[1:]:
+            sink[...] = sources[0].reshape(sink.shape)
+
+    def infer(self, inputs, cache_size):
+        self.infer_calls.append(([np.asarray(x).copy() for x in inputs], cache_size))
+        return [np.zeros((1, BLOCK, self.vocab), np.float32)]
+
+
+def _embedding_with_ids(vocab: int, hidden: int) -> torch.nn.Embedding:
+    embedding = torch.nn.Embedding(vocab, hidden)
+    with torch.no_grad():
+        embedding.weight.zero_()
+        embedding.weight[:, 0] = torch.arange(vocab, dtype=torch.float32)
+    return embedding
+
+
+def test_target_forward_pads_short_calls_and_replays_to_the_real_length(no_npu) -> None:
+    from transformers_mblt.utils.dflash.dflash_utils import MobilintDFlashTargetModel, NpuDataCalls
+
+    config = _tiny_config(npu_verify_tokens=BLOCK, npu_logit_rows=BLOCK, npu_padding_token_id=VOCAB - 1)
+    target = MobilintDFlashTargetModel(config, _internal_call=True)
+    fake = FakeMxq(VOCAB, 8, 2)
+    target.max_sequence, target.replay_channels = 8, 3
+    target.calls = NpuDataCalls(
+        fake,
+        lambda inputs: [([1, BLOCK, VOCAB], 0, "int8")] + [([1, inputs[0].shape[1], 8], i, None) for i in (1, 2)],
+        capacity=2,
+    )
+    target.npu_backend.mxq_models = [fake]
+    target.embed_tokens = _embedding_with_ids(VOCAB, 8)
+
+    predictions, features = target.forward([3, 4], cache=10)
+
+    sent, cache = fake.npu_calls[0]
+    assert cache == 10
+    assert sent[0][0, :, 0].tolist() == [3, 4, VOCAB - 1, VOCAB - 1]  # padded to npu_verify_tokens
+    assert predictions.tolist() == [4, 5]
+    assert features.shape == (2, 2 * 8)
+    assert features[:, 0].tolist() == [3, 4] and features[:, 8].tolist() == [3, 4]
+    (replay_input,), replay_cache = fake.infer_calls[0]
+    assert replay_input.shape == (1, 2, 3) and replay_cache == 10
+
+
+def test_draft_round_inputs_place_the_block_after_the_context(no_npu) -> None:
+    from transformers_mblt.utils.dflash.dflash_utils import MobilintDFlashDraftModel
+
+    config = _tiny_config(dflash_mask_token_id=VOCAB - 2)
+    draft = MobilintDFlashDraftModel(config, _internal_call=True)
+    fake = FakeMxq(VOCAB, 8, 2)
+    draft.npu_backend.mxq_models = [fake]
+    draft.channels, draft.max_context = [64, 8, 16], 32
+    draft.round_inputs, draft.prompt_inputs, draft.mask_rows = {}, None, None
+    draft.embed_tokens = _embedding_with_ids(VOCAB, 8)
+
+    features = np.ones((2, 16), np.float32)
+    draft.propose(features, anchor=7, start=12)
+
+    (placement, embeds, feats), cache = fake.npu_calls[0]
+    assert cache == 10  # the context rows start right after what the draft cache already holds
+    assert placement.shape == (1, 2 + BLOCK, 64)
+    assert [tuple(x) for x in np.argwhere(placement[0])] == [(2 + i, i) for i in range(BLOCK)]
+    assert embeds[0, :, 0].tolist() == [7] + [VOCAB - 2] * (BLOCK - 1)
+    assert feats[0, :2].tolist() == features.tolist() and not feats[0, 2:].any()
