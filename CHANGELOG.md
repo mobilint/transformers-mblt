@@ -6,8 +6,10 @@
 
 - DFlash speculative decoding for Qwen3.5 (`mobilint-qwen3_5-dflash`): `MobilintQwen3_5DFlashForCausalLM` pairs a
   Qwen3.5 target MXQ with a DFlash block-draft MXQ. The draft proposes 15 tokens per call from eight target layers'
-  outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length, so
-  `generate` returns exactly the target's greedy output (batch size 1). `last_dflash_stats` reports the rounds and
+  outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length
+  (batch size 1). Greedy `generate` returns exactly the target's greedy output and reads the int8 logits without
+  dequantizing them; `do_sample=True` (temperature, top-k, top-p) uses speculative sampling, so the output follows the
+  target's sampling distribution. `last_dflash_stats` reports the rounds and
   tokens per round. `scripts/build_dflash_hf_package.py` assembles the Hub folder from a compiled package and the
   upstream target and draft snapshots.
 

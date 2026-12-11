@@ -9,7 +9,13 @@ from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from transformers_mblt._npu import MobilintNPUBackend
 from transformers_mblt.models.qwen3_5_dflash.configuration_qwen3_5_dflash import MobilintQwen3_5DFlashConfig
-from transformers_mblt.utils.dflash.decoding import accepted_prefix, dflash_generate
+from transformers_mblt.utils.dflash.decoding import (
+    DFlashSampler,
+    QuantizedLogits,
+    TokenDistribution,
+    accepted_prefix,
+    dflash_generate,
+)
 
 VOCAB, BLOCK = 50, 4
 
@@ -17,6 +23,13 @@ VOCAB, BLOCK = 50, 4
 def _next_token(token: int) -> int:
     """The toy target's greedy rule: the next token depends on the previous one only."""
     return (token * 7 + 3) % VOCAB
+
+
+def _one_hot_logits(tokens: list[int]) -> QuantizedLogits:
+    """int8 logits peaking at each token, with a scale as the NPU returns them."""
+    values = np.full((len(tokens), VOCAB), -20, dtype=np.int8)
+    values[np.arange(len(tokens)), tokens] = 100
+    return QuantizedLogits(values, 0.25)
 
 
 def _greedy(prompt: list[int], count: int, eos: set[int]) -> list[int]:
@@ -39,12 +52,12 @@ class FakeTarget:
     def forward(self, tokens, cache, features_out=None):
         assert cache == len(self.cache_tokens), "the target must run right after its committed tokens"
         self.cache_tokens += list(tokens)
-        predictions = np.array([_next_token(t) for t in tokens])
+        logits = _one_hot_logits([_next_token(t) for t in tokens])
         features = np.asarray(tokens, dtype=np.float32)[:, None].repeat(2, axis=1)
         if features_out is not None:
             features_out[...] = features
             features = features_out
-        return predictions, features
+        return logits, features
 
     def replay(self, kept, cache):
         self.replays.append((kept, cache))
@@ -67,7 +80,7 @@ class FakeDraft:
         for i in range(BLOCK - 1):
             token = _next_token(token)
             proposals.append((token + 1) % VOCAB if i in self.wrong_at else token)
-        return np.array(proposals)
+        return _one_hot_logits(proposals)
 
 
 @pytest.mark.parametrize("wrong_at", [set(), {0}, {1}, {2}])
@@ -200,8 +213,8 @@ def test_save_and_load_keep_the_embedding_tables_exact(tmp_path, no_npu) -> None
     assert torch.equal(model.dflash_target_model.embed_tokens.weight, target)
     assert torch.equal(model.dflash_draft_model.embed_tokens.weight.to(torch.float32), draft.to(torch.float32))
 
-    with pytest.raises(NotImplementedError, match="greedy"):
-        model.generate(torch.tensor([[1, 2]]), do_sample=True)
+    with pytest.raises(ValueError, match="positive temperature"):
+        model.generate(torch.tensor([[1, 2]]), do_sample=True, temperature=0.0)
     with pytest.raises(NotImplementedError, match="batch size 1"):
         model.generate(torch.tensor([[1, 2], [3, 4]]))
     with pytest.raises(NotImplementedError, match="assistant_model"):
@@ -311,12 +324,14 @@ def test_target_forward_pads_short_calls_and_replays_to_the_real_length(no_npu) 
     target.npu_backend.mxq_models = [fake]
     target.embed_tokens = _embedding_with_ids(VOCAB, 8)
 
-    predictions, features = target.forward([3, 4], cache=10)
+    target.logits_scale = 0.5
+    logits, features = target.forward([3, 4], cache=10)
 
     sent, cache = fake.npu_calls[0]
     assert cache == 10
     assert sent[0][0, :, 0].tolist() == [3, 4, VOCAB - 1, VOCAB - 1]  # padded to npu_verify_tokens
-    assert predictions.tolist() == [4, 5]
+    assert logits.scale == 0.5 and logits.values.dtype == np.int8
+    assert logits.argmax().tolist() == [4, 5]  # only the real tokens' rows, read without the scale
     assert features.shape == (2, 2 * 8)
     assert features[:, 0].tolist() == [3, 4] and features[:, 8].tolist() == [3, 4]
     (replay_input,), replay_cache = fake.infer_calls[0]
@@ -332,10 +347,12 @@ def test_draft_round_inputs_place_the_block_after_the_context(no_npu) -> None:
     draft.npu_backend.mxq_models = [fake]
     draft.channels, draft.max_context = [64, 8, 16], 32
     draft.round_inputs, draft.prompt_inputs, draft.mask_rows = {}, None, None
+    draft.logits_scale = 0.5
     draft.embed_tokens = _embedding_with_ids(VOCAB, 8)
 
     features = np.ones((2, 16), np.float32)
-    draft.propose(features, anchor=7, start=12)
+    logits = draft.propose(features, anchor=7, start=12)
+    assert len(logits) == BLOCK - 1 and logits.scale == 0.5
 
     (placement, embeds, feats), cache = fake.npu_calls[0]
     assert cache == 10  # the context rows start right after what the draft cache already holds
@@ -343,3 +360,189 @@ def test_draft_round_inputs_place_the_block_after_the_context(no_npu) -> None:
     assert [tuple(x) for x in np.argwhere(placement[0])] == [(2 + i, i) for i in range(BLOCK)]
     assert embeds[0, :, 0].tolist() == [7] + [VOCAB - 2] * (BLOCK - 1)
     assert feats[0, :2].tolist() == features.tolist() and not feats[0, 2:].any()
+
+
+def test_quantized_logits_argmax_matches_the_dequantized_argmax() -> None:
+    rng = np.random.default_rng(0)
+    values = rng.integers(-128, 128, size=(6, VOCAB), dtype=np.int8)
+    logits = QuantizedLogits(values, 0.2996664047241211)
+    assert logits.argmax().tolist() == logits.dequantize().argmax(-1).tolist()
+    expected = torch.from_numpy(values.astype(np.float32))
+    assert torch.equal(logits.dequantize(), expected * 0.2996664047241211)
+    assert torch.equal(QuantizedLogits(values.astype(np.float32)).dequantize(), expected)
+
+
+def test_logits_scale_falls_back_to_float_unless_uniform_and_symmetric() -> None:
+    from types import SimpleNamespace
+
+    from transformers_mblt.utils.dflash.dflash_utils import _logits_scale
+
+    def model(**scale):
+        return SimpleNamespace(get_output_scale=lambda: [SimpleNamespace(**scale)])
+
+    assert _logits_scale(model(is_uniform=True, is_asymmetric=False, scale=0.3)) == pytest.approx(0.3)
+    assert _logits_scale(model(is_uniform=False, is_asymmetric=False, scale=0.0)) is None
+    assert _logits_scale(model(is_uniform=True, is_asymmetric=True, scale=0.3)) is None
+
+
+SMALL = 4
+# The toy target's sampling distribution: a Markov chain over SMALL tokens.
+TRANSITIONS = torch.tensor([[0.5, 0.2, 0.2, 0.1], [0.1, 0.6, 0.2, 0.1], [0.25, 0.25, 0.25, 0.25], [0.7, 0.1, 0.1, 0.1]])
+# The draft's guess: wrong on purpose, so rejections and resampling happen.
+DRAFT_GUESS = torch.tensor([0.1, 0.1, 0.4, 0.4])
+
+
+def _log_probs_as_logits(probs: torch.Tensor) -> QuantizedLogits:
+    return QuantizedLogits(torch.log(probs).numpy().astype(np.float32))
+
+
+class MarkovTarget(FakeTarget):
+    def forward(self, tokens, cache, features_out=None):
+        _, features = super().forward(tokens, cache, features_out)
+        return _log_probs_as_logits(TRANSITIONS[list(tokens)]), features
+
+
+class GuessDraft(FakeDraft):
+    def __init__(self, guess: torch.Tensor = DRAFT_GUESS) -> None:
+        super().__init__(set())
+        self.guess = guess
+
+    def propose(self, features, anchor, start):
+        return _log_probs_as_logits(self.guess.repeat(BLOCK - 1, 1))
+
+
+def test_speculative_sampling_follows_the_target_distribution() -> None:
+    """The first three sampled tokens follow the target chain, whatever the draft proposes."""
+    sampler = DFlashSampler([], torch.Generator().manual_seed(0))  # temperature 1, no filtering
+    trials = 6000
+    counts = torch.zeros(SMALL, SMALL, SMALL)
+    accepted = rejected = 0
+    for _ in range(trials):
+        generation = dflash_generate(
+            MarkovTarget(), GuessDraft(), [0], 3, eos_token_ids=[], block_size=BLOCK, max_cache=100, sampler=sampler
+        )
+        a, b, c = generation.tokens
+        counts[a, b, c] += 1
+        accepted += generation.rounds[0]["accepted"] > 0
+        rejected += generation.rounds[0]["accepted"] < 2
+    expected = TRANSITIONS[0][:, None, None] * TRANSITIONS[:, :, None] * TRANSITIONS[None, :, :]
+    total_variation = 0.5 * float((counts / trials - expected).abs().sum())
+    assert total_variation < 0.04
+    assert accepted and rejected  # both the acceptance and the resampling paths ran
+
+
+def test_sampling_accepts_every_proposal_when_the_draft_matches_the_target() -> None:
+    class StationaryTarget(FakeTarget):
+        def forward(self, tokens, cache, features_out=None):
+            _, features = super().forward(tokens, cache, features_out)
+            return _log_probs_as_logits(TRANSITIONS[2].repeat(len(tokens), 1)), features
+
+    sampler = DFlashSampler([], torch.Generator().manual_seed(1))
+    generation = dflash_generate(
+        StationaryTarget(),
+        GuessDraft(TRANSITIONS[2]),
+        [0],
+        9,
+        eos_token_ids=[],
+        block_size=BLOCK,
+        max_cache=100,
+        sampler=sampler,
+    )
+    assert [r["accepted"] for r in generation.rounds] == [BLOCK - 1, BLOCK - 1]
+
+
+def test_generate_samples_through_the_processors_and_is_seeded(tmp_path, no_npu, monkeypatch) -> None:
+    from safetensors.torch import save_file
+    from transformers import AutoModelForCausalLM, TopKLogitsWarper
+
+    import transformers_mblt
+    from transformers_mblt.utils.dflash import dflash_utils
+
+    transformers_mblt.register()
+    _tiny_config(torch_dtype="float32").save_pretrained(tmp_path)
+    save_file(
+        {
+            "dflash_target_model.embed_tokens.weight": torch.zeros(VOCAB, 8),
+            "dflash_draft_model.embed_tokens.weight": torch.zeros(VOCAB, 8, dtype=torch.bfloat16),
+        },
+        str(tmp_path / "model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    model = AutoModelForCausalLM.from_pretrained(tmp_path)
+    samplers = []
+
+    def fake_generate(target, draft, prompt, max_new_tokens, **kwargs):
+        samplers.append(kwargs["sampler"])
+        return dflash_generate(MarkovTarget(), GuessDraft(), [p % SMALL for p in prompt], max_new_tokens, **kwargs)
+
+    monkeypatch.setattr(dflash_utils, "dflash_generate", fake_generate)
+    torch.manual_seed(5)
+    first = model.generate(torch.tensor([[1]]), do_sample=True, temperature=0.7, top_k=3, max_new_tokens=12)
+    torch.manual_seed(5)
+    second = model.generate(torch.tensor([[1]]), do_sample=True, temperature=0.7, top_k=3, max_new_tokens=12)
+    assert torch.equal(first, second)
+    assert first.shape[1] == 13
+    assert any(isinstance(p, TopKLogitsWarper) and p.top_k == 3 for p in samplers[0].logits_processor)
+    model.generate(torch.tensor([[1]]), max_new_tokens=4)
+    assert samplers[-1] is None  # greedy runs without a sampler
+
+
+def _dense(distribution: TokenDistribution, vocab: int) -> torch.Tensor:
+    probs = distribution._on(None, vocab)
+    return probs / probs.sum()
+
+
+@pytest.mark.parametrize("temperature,top_k,top_p", [(0.7, 5, 1.0), (1.0, 3, 0.8), (0.6, 20, 0.95), (1.3, 1, 1.0)])
+def test_top_k_slice_matches_the_full_vocabulary_processors(temperature, top_k, top_p) -> None:
+    from transformers_mblt.utils.eagle3.decoding import prepare_logits_processor
+
+    rng = np.random.default_rng(3)
+    values = rng.integers(-40, 40, size=(6, VOCAB), dtype=np.int8)
+    values[0, :8] = 39  # ties straddling the k-th value: TopKLogitsWarper keeps them all
+    values[1, 10:14] = 39
+    logits = QuantizedLogits(values, 0.3)
+    processors = prepare_logits_processor(temperature, 0.0, top_p if top_p < 1.0 else 0.0, top_k)
+    sliced = DFlashSampler(processors).probs(logits)
+    assert all(d.indices is not None for d in sliced)
+    scores = logits.dequantize()
+    for processor in processors:
+        scores = processor(None, scores)
+    full = torch.softmax(scores, dim=-1)
+    for values_row, row, distribution in zip(torch.from_numpy(values), full, sliced):
+        sliced_row = _dense(distribution, VOCAB)
+        # TopPLogitsWarper orders tied logits with torch.sort, which is unstable, so which of several tokens tied at
+        # the top-p cutoff survive is arbitrary upstream too; the mass per logit value is what must match.
+        for value in values_row.unique():
+            group = values_row == value
+            torch.testing.assert_close(sliced_row[group].sum(), row[group].sum(), atol=1e-6, rtol=1e-5)
+
+
+def test_token_distribution_lookup_and_residual() -> None:
+    sparse = TokenDistribution(torch.tensor([0.5, 0.3, 0.2]), torch.tensor([2, 5, 9]))
+    other = TokenDistribution(torch.tensor([0.6, 0.4]), torch.tensor([2, 7]))
+    assert sparse.prob(5) == pytest.approx(0.3) and sparse.prob(4) == 0.0 and sparse.prob(10) == 0.0
+    residual = sparse.residual(other)
+    assert _dense(residual, 10).tolist() == pytest.approx([0, 0, 0, 0, 0, 0.6, 0, 0, 0, 0.4])
+    dense = TokenDistribution(torch.tensor([0.1, 0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.4, 0.0, 0.0]))
+    assert _dense(dense.residual(sparse), 10).tolist() == pytest.approx([0.1 / 0.5, 0, 0, 0, 0, 0, 0, 0.4 / 0.5, 0, 0])
+    assert sparse.residual(sparse) is sparse  # equal distributions resample from p itself
+
+
+def test_speculative_sampling_with_top_k_follows_the_truncated_target() -> None:
+    """With top-k the sliced path drives acceptance and resampling; the output follows the top-k-truncated chain."""
+    from transformers_mblt.utils.eagle3.decoding import prepare_logits_processor
+
+    sampler = DFlashSampler(prepare_logits_processor(1.0, 0.0, 0.0, 2), torch.Generator().manual_seed(2))
+    truncated = TRANSITIONS.clone()
+    truncated[truncated < truncated.topk(2, dim=-1).values[:, -1:]] = 0
+    truncated /= truncated.sum(-1, keepdim=True)
+    trials = 6000
+    counts = torch.zeros(SMALL, SMALL, SMALL)
+    for _ in range(trials):
+        generation = dflash_generate(
+            MarkovTarget(), GuessDraft(), [0], 3, eos_token_ids=[], block_size=BLOCK, max_cache=100, sampler=sampler
+        )
+        a, b, c = generation.tokens
+        counts[a, b, c] += 1
+    expected = truncated[0][:, None, None] * truncated[:, :, None] * truncated[None, :, :]
+    assert 0.5 * float((counts / trials - expected).abs().sum()) < 0.04

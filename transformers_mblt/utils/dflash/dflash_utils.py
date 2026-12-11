@@ -23,8 +23,9 @@ import torch
 import torch.nn as nn
 from transformers.generation import GenerationConfig, GenerationMixin
 
+from ..eagle3.decoding import prepare_logits_processor
 from ..modeling_utils import MobilintModelMixin
-from .decoding import DFlashGeneration, dflash_generate
+from .decoding import DFlashGeneration, DFlashSampler, QuantizedLogits, dflash_generate
 
 
 class NpuDataCalls:
@@ -58,6 +59,18 @@ class NpuDataCalls:
             source[...] = x.reshape(source.shape)
         self.model.infer_npu_data(sources, sinks, cache_size=cache_size)
         return [np.asarray(sink[...]) for sink in sinks]
+
+
+def _logits_scale(model: Any) -> Optional[float]:
+    """The logits output's quantization scale when it is one positive symmetric value, else ``None``.
+
+    Only then does an int8 readback keep the float logits' order (greedy argmax needs no scale) and dequantize with
+    one multiplication; otherwise the logits are read back as float32.
+    """
+    scale = model.get_output_scale()[0]
+    if scale.is_uniform and not scale.is_asymmetric and float(scale.scale) > 0:
+        return float(scale.scale)
+    return None
 
 
 def _embedding_rows(embedding: nn.Embedding, tokens: Sequence[int]) -> np.ndarray:
@@ -100,10 +113,12 @@ class MobilintDFlashTargetModel(MobilintModelMixin):
         if widths != expected:
             raise ValueError(f"{config.base_mxq_path}: output widths {widths}, expected {expected}")
         self.replay_channels = int(model.get_model_variant_handle(1).get_model_input_shape()[0][-1])
+        self.logits_scale = _logits_scale(model)
+        logits_dtype = DataType.Int8 if self.logits_scale is not None else None
 
         def output_specs(inputs: list[np.ndarray]) -> list[tuple]:
             rows = int(inputs[0].shape[1])
-            logits = ([1, min(config.npu_logit_rows, rows), config.vocab_size], 0, DataType.Int8)
+            logits = ([1, min(config.npu_logit_rows, rows), config.vocab_size], 0, logits_dtype)
             hidden = [([1, rows, config.hidden_size], i, None) for i in range(1, 1 + self.hidden_outputs)]
             return [logits] + hidden
 
@@ -118,12 +133,13 @@ class MobilintDFlashTargetModel(MobilintModelMixin):
 
     def forward(
         self, tokens: Sequence[int], cache: int, features_out: Optional[np.ndarray] = None
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[QuantizedLogits, np.ndarray]:
         """Run ``tokens`` at cache position ``cache``.
 
-        Returns ``(predictions, features)``: the greedy next token after each token (``-1`` where the target returns
-        no logits, before the last ``npu_logit_rows`` tokens) and the concatenated hidden outputs
-        ``(len(tokens), hidden_outputs * hidden)`` that the draft takes.
+        Returns ``(logits, features)``: the logits after each of the last tokens that have them (the target returns
+        logits for the last ``npu_logit_rows`` rows of a call, so all of a verification call's tokens and the last of
+        a prefill chunk's) and the concatenated hidden outputs ``(len(tokens), hidden_outputs * hidden)`` that the
+        draft takes.
         """
         config, count = self.config, len(tokens)
         if not 0 < count <= self.max_sequence or cache + count > config.npu_max_cache:
@@ -136,8 +152,8 @@ class MobilintDFlashTargetModel(MobilintModelMixin):
         rows = len(padded)
         values = self.calls.infer([_embedding_rows(self.embed_tokens, padded)], cache)
         logits = values[0].reshape(-1, config.vocab_size)
-        predictions = np.full(rows, -1, dtype=np.int64)
-        predictions[rows - len(logits) :] = logits.argmax(axis=-1)
+        # Logits rows cover the padded positions [rows - len(logits), rows); keep the ones of real tokens.
+        logits = logits[: count - (rows - len(logits))]
         layers = [value.reshape(rows, config.hidden_size)[:count] for value in values[1:]]
         destination = (
             features_out.reshape(count, self.hidden_outputs, config.hidden_size) if features_out is not None else None
@@ -145,7 +161,7 @@ class MobilintDFlashTargetModel(MobilintModelMixin):
         features = np.stack(layers, axis=1, out=destination).reshape(count, -1)
         if count < rows:
             self.replay(count, cache)
-        return predictions[:count].copy(), features
+        return QuantizedLogits(logits, self.logits_scale), features
 
     def replay(self, kept: int, cache: int) -> None:
         """Set the recurrent state to the one after the first ``kept`` tokens of the last call at ``cache``."""
@@ -195,6 +211,7 @@ class MobilintDFlashDraftModel(MobilintModelMixin):
             )
             - self.block_size
         )
+        self.logits_scale = _logits_scale(self.npu_backend.mxq_model)
         self.round_inputs, self.prompt_inputs, self.mask_rows = {}, None, None
 
     def get_input_embeddings(self) -> nn.Module:
@@ -237,9 +254,8 @@ class MobilintDFlashDraftModel(MobilintModelMixin):
 
             model = self.npu_backend.mxq_model
             sources = [model.acquire_input_npu_data(list(shape), i, False) for i, shape in enumerate(shapes)]
-            sink = model.acquire_output_npu_data(
-                [1, self.block_size, self.config.vocab_size], 0, False, DataType.Int8
-            )
+            dtype = [DataType.Int8] if self.logits_scale is not None else []
+            sink = model.acquire_output_npu_data([1, self.block_size, self.config.vocab_size], 0, False, *dtype)
             arrays = {width: source[...] for width, source in zip(self.channels, sources)}
             self._set_padding_and_masks(arrays, context_len)
             self.round_inputs[context_len] = arrays, (sources, sink)
@@ -250,12 +266,12 @@ class MobilintDFlashDraftModel(MobilintModelMixin):
         arrays, _ = self._inputs(count)
         return arrays[self.feature_channels][0, :count]
 
-    def propose(self, features: np.ndarray, anchor: int, start: int) -> np.ndarray:
-        """``dflash_block_size - 1`` proposed tokens after ``anchor``, the token at position ``start``."""
+    def propose(self, features: np.ndarray, anchor: int, start: int) -> QuantizedLogits:
+        """Logits of the ``dflash_block_size - 1`` proposals after ``anchor``, the token at position ``start``."""
         block, model = self.block_size, self.npu_backend.mxq_model
         cache = start - len(features)
         anchor_row = _embedding_rows(self.embed_tokens, [anchor])
-        logits = None
+        logits, scale = None, None
         for offset in range(0, len(features), self.max_context):
             chunk = features[offset : offset + self.max_context]
             context_len = len(chunk)
@@ -266,22 +282,25 @@ class MobilintDFlashDraftModel(MobilintModelMixin):
             if buffers is None:
                 self._set_padding_and_masks(arrays, context_len)
                 inputs = [arrays[width] for width in self.channels]
-                logits = model.infer(inputs, cache_size=cache + offset)[0]
+                logits, scale = model.infer(inputs, cache_size=cache + offset)[0], None  # float32 readback
             else:
                 sources, sink = buffers
                 model.infer_npu_data(sources, [sink], cache_size=cache + offset)
-                logits = sink[...]
+                logits, scale = sink[...], self.logits_scale
         logits = np.asarray(logits).reshape(-1, self.config.vocab_size)
         if len(logits) not in (block - 1, block):
             raise ValueError(f"unexpected draft logits shape {logits.shape}")
-        return logits[-(block - 1) :].argmax(axis=-1)
+        return QuantizedLogits(logits[-(block - 1) :], scale)
 
 
 class MobilintDFlashGenerationMixin(GenerationMixin):
-    """``generate`` for DFlash releases: greedy, batch size 1, exactly the target's greedy output.
+    """``generate`` for DFlash releases with batch size 1.
 
-    Sampling, beam search, assistant models, logits processors and stopping criteria are not supported. The child
-    runtimes live at ``dflash_target_model`` and ``dflash_draft_model``.
+    Greedy decoding returns exactly the target's greedy output; ``do_sample=True`` samples with ``temperature``,
+    ``top_k`` and ``top_p`` by speculative sampling, so the output follows the target's sampling distribution (see
+    :mod:`~transformers_mblt.utils.dflash.decoding`). Beam search, assistant models, custom logits processors and
+    stopping criteria are not supported. The child runtimes live at ``dflash_target_model`` and
+    ``dflash_draft_model``.
     """
 
     _UNSUPPORTED_GENERATE_KWARGS = (
@@ -292,8 +311,8 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         "negative_prompt_ids",
     )
 
-    # GenerationConfig fields the greedy loop honors. Sampling knobs are inert with do_sample=False, as in upstream
-    # greedy search; every other field that differs from its default is rejected instead of silently ignored.
+    # GenerationConfig fields the loop honors. The sampling knobs only act with do_sample=True, as in upstream; every
+    # other field that differs from its default is rejected instead of silently ignored.
     _SUPPORTED_GENERATION_FIELDS = frozenset(
         {
             "max_new_tokens",
@@ -324,8 +343,8 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         for key in list(kwargs):
             if hasattr(config, key):
                 setattr(config, key, kwargs.pop(key))
-        if config.do_sample:
-            raise NotImplementedError("DFlash generation is greedy only; pass do_sample=False.")
+        if config.do_sample and not (config.temperature or 0) > 1e-5:
+            raise ValueError(f"do_sample=True needs a positive temperature; got {config.temperature!r}.")
         if (config.num_beams or 1) != 1:
             raise NotImplementedError("DFlash generation does not support beam search.")
         # Underscore keys are loader internals (``_from_model_config``, or ``_internal_call`` that ``from_pretrained``
@@ -337,7 +356,7 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         )
         if unsupported:
             raise NotImplementedError(
-                f"DFlash generation is plain greedy decoding and does not apply {unsupported}; "
+                f"DFlash generation applies only temperature, top_k and top_p, not {unsupported}; "
                 "remove them from the call or generation_config."
             )
         return config
@@ -350,7 +369,7 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         streamer: Any = None,
         **kwargs: Any,
     ) -> torch.LongTensor:
-        """Greedy DFlash generation for one prompt; returns the prompt followed by the generated tokens."""
+        """DFlash generation for one prompt; returns the prompt followed by the generated tokens."""
         for name in self._UNSUPPORTED_GENERATE_KWARGS:
             if kwargs.get(name) is not None:
                 raise NotImplementedError(f"DFlash generation does not support {name!r}.")
@@ -374,8 +393,13 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         max_new_tokens = config.max_new_tokens
         if max_new_tokens is None:
             max_new_tokens = (config.max_length or self.config.npu_max_cache) - len(prompt)
-        eos = config.eos_token_id if config.eos_token_id is not None else self.config.eos_token_id
+        eos = config.eos_token_id if config.eos_token_id is not None else getattr(self.config, "eos_token_id", None)
         eos = [] if eos is None else [eos] if isinstance(eos, int) else list(eos)
+
+        sampler = None
+        if config.do_sample:
+            processors = prepare_logits_processor(config.temperature, 0.0, config.top_p or 0.0, config.top_k or 0)
+            sampler = DFlashSampler(processors)
 
         if streamer is not None:
             streamer.put(input_ids.cpu())
@@ -387,6 +411,7 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
             eos_token_ids=eos,
             block_size=int(self.config.dflash_block_size),
             max_cache=int(self.config.npu_max_cache),
+            sampler=sampler,
             on_tokens=(lambda tokens: streamer.put(torch.tensor(tokens, dtype=torch.long))) if streamer else None,
         )
         if streamer is not None:

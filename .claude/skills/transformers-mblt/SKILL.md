@@ -256,8 +256,13 @@ description: >-
   `utils/dflash/dflash_utils.py::MobilintDFlashTargetModel` (`base_` backend) and `MobilintDFlashDraftModel`
   (`draft_` backend) under `MobilintDFlashConfigMixin`; the loop is `utils/dflash/decoding.py::dflash_generate`,
   which only needs the small target/draft protocols, so tests drive it with host fakes.
-- The output must stay exactly the target's greedy output: keep the accepted prefix + target token rule, the EOS cut
-  inside a round, and the recurrent-state `replay` whenever fewer tokens are kept than were verified.
+- Greedy output must stay exactly the target's greedy output, and sampled output must follow the target's sampling
+  distribution (speculative sampling in `DFlashSampler.accept`; the q of every proposal is fixed before it is
+  drawn). Keep the EOS cut inside a round and the recurrent-state `replay` whenever fewer tokens are kept than were
+  verified. `test_speculative_sampling_follows_the_target_distribution` checks the sampled distribution.
+- Logits come back as `QuantizedLogits` (int8 + one symmetric scale). Greedy takes the int8 argmax and never applies
+  the scale; sampling dequantizes only the rows it reads. `_logits_scale` falls back to float32 readback when an MXQ's
+  logits scale is not uniform, symmetric and positive, since only then is the int8 argmax the float argmax.
 - The target embedding table is `embed_tokens @ R` in float32; never cast it to a 16-bit type. Releases keep
   `"torch_dtype": "float32"` in `config.json` so loading does not narrow it. The draft table may be bfloat16.
 
