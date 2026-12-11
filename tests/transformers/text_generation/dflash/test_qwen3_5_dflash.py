@@ -206,6 +206,57 @@ def test_save_and_load_keep_the_embedding_tables_exact(tmp_path, no_npu) -> None
         model.generate(torch.tensor([[1, 2], [3, 4]]))
     with pytest.raises(NotImplementedError, match="assistant_model"):
         model.generate(torch.tensor([[1, 2]]), assistant_model=object())
+    # Settings the greedy loop does not apply are rejected, not silently ignored.
+    for kwargs in ({"min_new_tokens": 5}, {"suppress_tokens": [3]}, {"repetition_penalty": 1.2}, {"unknown": 1}):
+        with pytest.raises(NotImplementedError, match=next(iter(kwargs))):
+            model.generate(torch.tensor([[1, 2]]), **kwargs)
+    model.generation_config.no_repeat_ngram_size = 3
+    with pytest.raises(NotImplementedError, match="no_repeat_ngram_size"):
+        model.generate(torch.tensor([[1, 2]]))
+    model.generation_config.no_repeat_ngram_size = 0
+
+
+def test_generate_accepts_greedy_settings_and_inert_sampling_knobs(tmp_path, no_npu, monkeypatch) -> None:
+    from safetensors.torch import save_file
+    from transformers import AutoModelForCausalLM
+
+    import transformers_mblt
+    from transformers_mblt.utils.dflash import dflash_utils
+    from transformers_mblt.utils.dflash.decoding import DFlashGeneration
+
+    transformers_mblt.register()
+    _tiny_config(torch_dtype="float32").save_pretrained(tmp_path)
+    save_file(
+        {
+            "dflash_target_model.embed_tokens.weight": torch.zeros(VOCAB, 8),
+            "dflash_draft_model.embed_tokens.weight": torch.zeros(VOCAB, 8, dtype=torch.bfloat16),
+        },
+        str(tmp_path / "model.safetensors"),
+        metadata={"format": "pt"},
+    )
+    # A shipped generation_config.json is loaded with the from_pretrained kwargs, internals included.
+    (tmp_path / "generation_config.json").write_text('{"do_sample": false, "max_new_tokens": 512, "eos_token_id": [4]}')
+    model = AutoModelForCausalLM.from_pretrained(tmp_path)
+    calls = []
+
+    def fake_generate(target, draft, prompt, max_new_tokens, **kwargs):
+        calls.append((prompt, max_new_tokens, list(kwargs["eos_token_ids"])))
+        return DFlashGeneration([9, 8], 0.1, 0.2, [{"kept": 1}])
+
+    monkeypatch.setattr(dflash_utils, "dflash_generate", fake_generate)
+    output = model.generate(
+        torch.tensor([[1, 2]]),
+        max_new_tokens=7,
+        eos_token_id=4,
+        do_sample=False,
+        temperature=0.7,
+        top_p=0.9,
+        pad_token_id=0,
+        attention_mask=torch.ones(1, 2, dtype=torch.long),
+    )
+    assert output.tolist() == [[1, 2, 9, 8]]
+    assert calls == [([1, 2], 7, [4])]
+    assert model.last_dflash_stats["rounds"] == 1
 
 
 class FakeMxq:

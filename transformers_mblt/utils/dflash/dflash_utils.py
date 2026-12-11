@@ -16,7 +16,6 @@ target) and the draft table is the upstream ``embed_tokens``.
 
 from __future__ import annotations
 
-import warnings
 from typing import Any, Callable, Optional, Sequence
 
 import numpy as np
@@ -293,6 +292,25 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         "negative_prompt_ids",
     )
 
+    # GenerationConfig fields the greedy loop honors. Sampling knobs are inert with do_sample=False, as in upstream
+    # greedy search; every other field that differs from its default is rejected instead of silently ignored.
+    _SUPPORTED_GENERATION_FIELDS = frozenset(
+        {
+            "max_new_tokens",
+            "max_length",
+            "eos_token_id",
+            "pad_token_id",
+            "bos_token_id",
+            "do_sample",
+            "num_beams",
+            "use_cache",
+            "temperature",
+            "top_k",
+            "top_p",
+            "transformers_version",
+        }
+    )
+
     @property
     def last_dflash_stats(self) -> dict[str, float | int | None]:
         """Statistics of the most recent ``generate`` call (``{}`` before the first)."""
@@ -310,6 +328,18 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
             raise NotImplementedError("DFlash generation is greedy only; pass do_sample=False.")
         if (config.num_beams or 1) != 1:
             raise NotImplementedError("DFlash generation does not support beam search.")
+        # Underscore keys are loader internals (``_from_model_config``, or ``_internal_call`` that ``from_pretrained``
+        # forwards into a loaded ``generation_config.json``), not generation settings.
+        unsupported = sorted(
+            key
+            for key in config.to_diff_dict()
+            if key not in self._SUPPORTED_GENERATION_FIELDS and not key.startswith("_")
+        )
+        if unsupported:
+            raise NotImplementedError(
+                f"DFlash generation is plain greedy decoding and does not apply {unsupported}; "
+                "remove them from the call or generation_config."
+            )
         return config
 
     @torch.no_grad()
@@ -337,8 +367,8 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         if attention_mask is not None and not bool(attention_mask.all()):
             raise NotImplementedError("DFlash generation does not support padded prompts.")
         config = self._resolve_dflash_generation_config(generation_config, kwargs)
-        for name in kwargs:
-            warnings.warn(f"DFlash generation ignores {name!r}.", UserWarning, stacklevel=2)
+        if kwargs:
+            raise NotImplementedError(f"DFlash generation does not support {sorted(kwargs)}.")
 
         prompt = input_ids[0].tolist()
         max_new_tokens = config.max_new_tokens
