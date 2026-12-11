@@ -385,6 +385,7 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
             )
         if attention_mask is not None and not bool(attention_mask.all()):
             raise NotImplementedError("DFlash generation does not support padded prompts.")
+        eos_requested = "eos_token_id" in kwargs  # an explicit None turns EOS stopping off
         config = self._resolve_dflash_generation_config(generation_config, kwargs)
         if kwargs:
             raise NotImplementedError(f"DFlash generation does not support {sorted(kwargs)}.")
@@ -393,7 +394,9 @@ class MobilintDFlashGenerationMixin(GenerationMixin):
         max_new_tokens = config.max_new_tokens
         if max_new_tokens is None:
             max_new_tokens = (config.max_length or self.config.npu_max_cache) - len(prompt)
-        eos = config.eos_token_id if config.eos_token_id is not None else getattr(self.config, "eos_token_id", None)
+        eos = config.eos_token_id
+        if eos is None and not eos_requested:
+            eos = getattr(self.config, "eos_token_id", None)
         eos = [] if eos is None else [eos] if isinstance(eos, int) else list(eos)
 
         sampler = None

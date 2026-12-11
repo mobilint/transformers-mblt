@@ -282,6 +282,15 @@ def test_generate_accepts_greedy_settings_and_inert_sampling_knobs(tmp_path, no_
     assert calls == [([1, 2], 7, [4])]
     assert model.last_dflash_stats["rounds"] == 1
 
+    # EOS comes from generation_config.json, an explicit eos_token_id=None turns EOS stopping off, and the model
+    # config is the source only when the generation config has no EOS at all.
+    model.config.eos_token_id = [6]  # releases carry EOS ids in config.json too
+    model.generate(torch.tensor([[1, 2]]), max_new_tokens=3)
+    model.generate(torch.tensor([[1, 2]]), max_new_tokens=3, eos_token_id=None)
+    model.generation_config.eos_token_id = None
+    model.generate(torch.tensor([[1, 2]]), max_new_tokens=3)
+    assert [eos for _, _, eos in calls[1:]] == [[4], [], [6]]
+
 
 class FakeMxq:
     """Records calls and returns deterministic outputs: logits peak at (row token + 1), hidden rows echo the input."""
