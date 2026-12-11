@@ -19,7 +19,8 @@ round, and a fully accepted block appends a sample from ``p`` after it (speculat
 The output then follows the target's sampling distribution. A DFlash block computes every ``q`` in one call, before
 any proposal is drawn, which this rule allows. With top-k, each row's top-k threshold is found on the int8 values
 (the scale keeps their order) and only the tokens at or above it, ties included as in ``TopKLogitsWarper``, are
-dequantized and passed through the remaining processors; the distributions equal the full-vocabulary ones.
+dequantized and passed through the remaining processors; a row whose top-p cutoff falls inside tied logits is
+recomputed over the whole vocabulary, so every distribution equals the full-vocabulary one token for token.
 
 The loop only needs the small ``target`` / ``draft`` interfaces below, so it runs against host fakes in tests.
 """
@@ -131,6 +132,9 @@ class DFlashSampler:
         """Next-token probabilities after the logits processors, one per logits row."""
         if self.top_k and self.top_k < logits.values.shape[-1]:
             return self._top_k_probs(logits)
+        return self._full_probs(logits)
+
+    def _full_probs(self, logits: QuantizedLogits) -> list[TokenDistribution]:
         scores = logits.dequantize()
         for processor in self.logits_processor:
             scores = processor(None, scores)
@@ -140,11 +144,20 @@ class DFlashSampler:
         values = torch.from_numpy(np.ascontiguousarray(logits.values))
         thresholds = torch.topk(values, self.top_k, dim=-1).values[:, -1:]
         rows = []
-        for row, threshold in zip(values, thresholds):
+        for i, (row, threshold) in enumerate(zip(values, thresholds)):
             indices = torch.nonzero(row >= threshold).view(-1)
             scores = QuantizedLogits(row[indices].numpy()[None], logits.scale).dequantize()
             for processor in self.slice_processors:
                 scores = processor(None, scores)
+            removed = torch.isinf(scores[0])
+            if removed.any() and not removed.all():
+                kept_values, removed_values = row[indices][~removed], row[indices][removed]
+                if kept_values.min() == removed_values.max():
+                    # Top-p cut through tied logits. TopPLogitsWarper orders ties with an unstable sort, so which of
+                    # them survive depends on the input it sorts; recompute this row over the whole vocabulary to
+                    # keep exactly the full-vocabulary choice.
+                    rows.extend(self._full_probs(logits[i : i + 1]))
+                    continue
             rows.append(TokenDistribution(torch.softmax(scores[0], dim=-1), indices))
         return rows
 

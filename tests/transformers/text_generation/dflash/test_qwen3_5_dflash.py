@@ -180,6 +180,17 @@ def test_unprefixed_npu_kwargs_apply_to_both_backends() -> None:
     assert config.draft_max_batch_size == 1
 
 
+def test_from_pretrained_fans_unprefixed_npu_kwargs_out_to_both_backends(tmp_path) -> None:
+    _tiny_config().save_pretrained(tmp_path)
+
+    config, unused = MobilintQwen3_5DFlashConfig.from_pretrained(tmp_path, dev_no=1, return_unused_kwargs=True)
+    assert (config.base_dev_no, config.draft_dev_no) == (1, 1)
+    assert unused == {}
+
+    config = MobilintQwen3_5DFlashConfig.from_pretrained(tmp_path, dev_no=1, base_dev_no=2)
+    assert (config.base_dev_no, config.draft_dev_no) == (2, 1)  # the prefixed override wins for its backend
+
+
 @pytest.fixture
 def no_npu(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(MobilintNPUBackend, "create", lambda self: None)
@@ -500,21 +511,17 @@ def test_top_k_slice_matches_the_full_vocabulary_processors(temperature, top_k, 
     values = rng.integers(-40, 40, size=(6, VOCAB), dtype=np.int8)
     values[0, :8] = 39  # ties straddling the k-th value: TopKLogitsWarper keeps them all
     values[1, 10:14] = 39
+    values[2, 20:23] = 39  # ties straddling the top-p cutoff: full-vocabulary order decides which survive
+    values[2, 23:30] = 38
     logits = QuantizedLogits(values, 0.3)
     processors = prepare_logits_processor(temperature, 0.0, top_p if top_p < 1.0 else 0.0, top_k)
     sliced = DFlashSampler(processors).probs(logits)
-    assert all(d.indices is not None for d in sliced)
     scores = logits.dequantize()
     for processor in processors:
         scores = processor(None, scores)
     full = torch.softmax(scores, dim=-1)
-    for values_row, row, distribution in zip(torch.from_numpy(values), full, sliced):
-        sliced_row = _dense(distribution, VOCAB)
-        # TopPLogitsWarper orders tied logits with torch.sort, which is unstable, so which of several tokens tied at
-        # the top-p cutoff survive is arbitrary upstream too; the mass per logit value is what must match.
-        for value in values_row.unique():
-            group = values_row == value
-            torch.testing.assert_close(sliced_row[group].sum(), row[group].sum(), atol=1e-6, rtol=1e-5)
+    for row, distribution in zip(full, sliced):
+        torch.testing.assert_close(_dense(distribution, VOCAB), row, atol=1e-6, rtol=1e-5)
 
 
 def test_token_distribution_lookup_and_residual() -> None:

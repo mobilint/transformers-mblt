@@ -1377,9 +1377,14 @@ class MobilintDFlashConfigMixin(PretrainedConfig):
         tuple["MobilintDFlashConfigMixin", dict[str, Any]],
     ]:
         """Buffer ``base_*`` / ``draft_*`` NPU kwargs across HF's ``from_dict``, as in
-        :meth:`MobilintEagle3ConfigMixin.from_dict`."""
+        :meth:`MobilintEagle3ConfigMixin.from_dict`. Unprefixed NPU kwargs (``from_pretrained(path, dev_no=1)``) apply
+        to both backends, and a prefixed one overrides them for its backend."""
         return_unused_kwargs = kwargs.pop("return_unused_kwargs", False)
-        subs = {prefix: _split_npu_backend_kwargs(kwargs, prefix=prefix) for prefix in cls._DFLASH_BACKEND_PREFIXES}
+        shared = _split_npu_backend_kwargs(kwargs, prefix="")
+        subs = {
+            prefix: {**shared, **_split_npu_backend_kwargs(kwargs, prefix=prefix)}
+            for prefix in cls._DFLASH_BACKEND_PREFIXES
+        }
 
         config, unused_kwargs = super().from_dict(
             config_dict, return_unused_kwargs=True, **kwargs
