@@ -650,8 +650,8 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 transformers_mblt.register()
 path = "<release folder or repository id>"
-tokenizer = AutoTokenizer.from_pretrained(path)
-model = AutoModelForCausalLM.from_pretrained(path)
+tokenizer = AutoTokenizer.from_pretrained(path, trust_remote_code=True)
+model = AutoModelForCausalLM.from_pretrained(path, trust_remote_code=True)
 text = tokenizer.apply_chat_template(
     [{"role": "user", "content": "..."}], tokenize=False, add_generation_prompt=True, enable_thinking=False
 )
