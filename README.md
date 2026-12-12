@@ -14,7 +14,7 @@ Run Mobilint pre-quantized generative AI models on Mobilint NPUs through Hugging
 [Transformers](https://github.com/huggingface/transformers). `transformers-mblt` supplies the
 Mobilint configuration, model, cache, processor, and generation classes behind the standard
 `transformers` Auto classes and `pipeline(...)`. It covers LLMs, VLMs, speech recognition,
-image captioning, masked language models, and EAGLE-3 speculative decoding.
+image captioning, masked language models, and EAGLE-3 and DFlash speculative decoding.
 
 Models run on Mobilint [ARIES](https://www.mobilint.com/aries) and
 [REGULUS](https://www.mobilint.com/regulus) boards. Supported target-device identifiers are
@@ -93,7 +93,7 @@ print(list_models("text-generation"))
 
 | Task | Architectures |
 | --- | --- |
-| `text-generation` | Llama, Qwen2, Qwen3, Qwen3-MoE, EXAONE 3.5, EXAONE 4.0, Cohere2, EAGLE-3 (Llama, Qwen2, Qwen3, EXAONE 3.5) |
+| `text-generation` | Llama, Qwen2, Qwen3, Qwen3-MoE, EXAONE 3.5, EXAONE 4.0, Cohere2, EAGLE-3 (Llama, Qwen2, Qwen3, EXAONE 3.5), DFlash (Qwen3.5) |
 | `image-text-to-text` | Qwen2-VL, Qwen3-VL, Sarashina2.2-Vision, Aya Vision (SigLIP + Cohere2), D1 (LiquidAI d1 decision model: `system_one`, `probabilities`) |
 | `automatic-speech-recognition` | Whisper, Qwen3-ASR, LFM2-Audio |
 | `image-to-text` | BLIP |

@@ -635,6 +635,25 @@ weights, the tokenizer files, the proxy and the model card (measured sections fr
 `core_mode: single`. The card's licence comes from the snapshot's model card, or `--license`. The output folder
 must be empty, so no file of an earlier build is uploaded with it.
 
+### DFlash speculative decoding (Qwen3.5)
+
+`MobilintQwen3_5DFlashForCausalLM` (`model_type` `mobilint-qwen3_5-dflash`, `AutoModelForCausalLM`) pairs a Qwen3.5
+target MXQ with a [DFlash](https://github.com/z-lab/dflash) block-draft MXQ and loads like the other Hub models in the
+Quick Start. Each round the draft proposes 15 tokens in one call from eight target layers' outputs, and the target
+verifies them in one call and replays its Gated DeltaNet state to the accepted length.
+
+`generate` runs batch size 1 without padding. Greedy decoding keeps only tokens that are the target's argmax, taken on
+the int8 logits without dequantizing them; the NPU's logits for a position can move by one int8 step with its place
+in a verification call, so near-ties may resolve differently from a token-by-token run. `do_sample=True` applies
+`temperature`, `top_k` and `top_p` and accepts proposals by speculative sampling, so the output follows the target's
+sampling distribution; with `top_k` it finds the top-k on the int8 values and dequantizes only those tokens. Any other setting raises `NotImplementedError`, whether passed to `generate` or set
+in `generation_config`: beam search, `assistant_model`, custom `logits_processor` or `stopping_criteria`,
+`min_new_tokens`, `suppress_tokens`, `repetition_penalty` and unknown keyword arguments. A `streamer` receives each
+round's tokens, and `model.last_dflash_stats` reports the rounds and tokens per round of the last call.
+The prompt plus `max_new_tokens` plus 16 must fit `npu_max_cache` (4,093 for the 9B build). The target and draft
+backends take the EAGLE-3 `base_` and `draft_` prefixes; unprefixed NPU keyword arguments apply to both.
+`scripts/build_dflash_hf_package.py` assembles a Hub folder from a compiled package and the upstream snapshots.
+
 ## Host-Side Sampling
 
 With `do_sample=True` and both `top_k` and `top_p` set (Qwen3 ships `temperature=0.6, top_k=20, top_p=0.95`),

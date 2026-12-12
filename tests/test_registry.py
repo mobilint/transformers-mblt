@@ -35,6 +35,7 @@ def test_register_exposes_mobilint_model_types_to_auto_config() -> None:
         "mobilint-sarashina2_vision",
         "mobilint-d1",
         "mobilint-exaone-eagle3",
+        "mobilint-qwen3_5-dflash",
         "mobilint-bert-embedding",
         "mobilint-xlm-roberta",
     ):
