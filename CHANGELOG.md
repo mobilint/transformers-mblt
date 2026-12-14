@@ -8,6 +8,15 @@
   `static_image_token_length` (as `mobilint/Qwen3-VL-2B-Instruct-static-256x256-Batch16-aries-rb` does) reject
   prompts whose image placeholders are not at those KV slots, such as a system prompt or text before the image, instead
   of running them with wrong positions. Releases without the fields log a warning once.
+- Qwen3.5 (`mobilint-qwen3_5_text`, `mobilint-qwen3_5`; Transformers 5.2 or later): `MobilintQwen3_5ForCausalLM` runs
+  a text-only release and `MobilintQwen3_5ForConditionalGeneration` a static vision-language release. The language
+  model is one qbcompiler `--part pair` MXQ (qbruntime 1.6.0 or later) whose prefill and decode variants share one KV
+  cache; the Gated DeltaNet recurrent states and convolution histories stay on the device, and the model zeroes them
+  (`reset_fixed_tail_cache_memory`) whenever a cache row starts a new sequence. A static release ships
+  `static_image_size`, `static_image_token_offset` and `static_image_token_length`; `MobilintQwen3_5Processor`
+  resizes every image to that size, and the model rejects prompts whose image does not sit at the compiled slots
+  (text-only prompts included), video, and several images per prompt. Dynamic releases (external RoPE inputs) are
+  detected from the MXQs and rejected for now.
 - DFlash speculative decoding for Qwen3.5 (`mobilint-qwen3_5-dflash`): `MobilintQwen3_5DFlashForCausalLM` pairs a
   Qwen3.5 target MXQ with a DFlash block-draft MXQ. The draft proposes 15 tokens per call from eight target layers'
   outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length
