@@ -113,6 +113,28 @@ def test_static_vl_greedy_generation_matches_upstream(tmp_path) -> None:
     assert pair.resets == [0, 0]
 
 
+def _left_padded(inputs: dict, count: int) -> dict:
+    padded = dict(inputs)
+    for key, fill in (("input_ids", 0), ("attention_mask", 0), ("mm_token_type_ids", 0)):
+        if key in inputs:
+            pad = torch.full((1, count), fill, dtype=inputs[key].dtype)
+            padded[key] = torch.cat([pad, inputs[key]], dim=1)
+    return padded
+
+
+@pytest.mark.usefixtures("no_npu")
+def test_static_vl_left_padding_never_reaches_the_mxq(tmp_path) -> None:
+    reference = _vl_reference()
+    inputs = _vl_inputs([10, 11, 12, 4, 3, 1, 6, 3])
+    _save_vl_release(tmp_path, reference)
+    model, pair, _vision = _load_vl(tmp_path, reference, inputs)
+    expected = greedy_tokens(model, **inputs)
+
+    pair.calls.clear()
+    assert greedy_tokens(model, **_left_padded(inputs, 3)) == expected
+    assert pair.calls[0] == (0, 0, inputs["input_ids"].shape[1])  # the image stays at its compiled slots
+
+
 @pytest.mark.usefixtures("no_npu")
 def test_static_vl_rejects_prompts_that_do_not_match_the_baked_layout(tmp_path) -> None:
     reference = _vl_reference()

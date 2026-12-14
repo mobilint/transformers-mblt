@@ -66,6 +66,21 @@ def test_text_greedy_generation_matches_upstream(tmp_path) -> None:
 
 
 @pytest.mark.usefixtures("no_npu")
+def test_left_padding_does_not_advance_the_recurrent_state(tmp_path) -> None:
+    reference = _text_reference()
+    model, pair = _load_text(tmp_path, reference)
+    input_ids = torch.tensor([[1, 2, 3, 40, 41, 42, 43, 44]])
+    expected = model(input_ids=input_ids, logits_to_keep=0).logits
+
+    padded = torch.cat([torch.zeros((1, 2), dtype=torch.long), input_ids], dim=1)
+    mask = torch.cat([torch.zeros((1, 2), dtype=torch.long), torch.ones_like(input_ids)], dim=1)
+    logits = model(input_ids=padded, attention_mask=mask, logits_to_keep=0).logits
+    assert pair.calls[-1] == (0, 0, input_ids.shape[1])
+    assert bool(torch.isneginf(logits[:, :2]).all())  # padded rows, as in the batched path
+    torch.testing.assert_close(logits[:, 2:], expected)
+
+
+@pytest.mark.usefixtures("no_npu")
 def test_chunked_prefill_carries_the_state_between_chunks(tmp_path) -> None:
     reference = _text_reference()
     input_ids = torch.randint(10, 290, (1, 21), generator=torch.Generator().manual_seed(3))

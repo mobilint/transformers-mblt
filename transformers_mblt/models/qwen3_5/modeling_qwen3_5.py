@@ -197,6 +197,12 @@ class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
             )
         inputs_embeds = inputs_embeds.detach()  # the MXQ is not differentiable; its input goes through numpy
         effective_attention_mask = self.resolve_batched_attention_mask(inputs_embeds, attention_mask)
+        kept_columns = None
+        if effective_attention_mask is None and attention_mask is not None:
+            # A padded token would take a KV slot and advance the recurrent state. The batched path drops padding
+            # itself; the single-row path runs only the real tokens of this call (the mask's last columns).
+            kept_columns, inputs_embeds = self._drop_padding(inputs_embeds, attention_mask, logits_to_keep)
+            cache_position = None
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
@@ -213,7 +219,30 @@ class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
             logits_to_keep=logits_to_keep,
         )
         # The single-row path returns the MXQ's own rank; give every caller (batch, positions, vocab).
-        return logits.reshape(inputs_embeds.shape[0], -1, logits.shape[-1])
+        logits = logits.reshape(inputs_embeds.shape[0], -1, logits.shape[-1])
+        if kept_columns is not None and logits_to_keep == 0:
+            # Every position was asked for: put the real rows back in place and give the padded ones -inf, as the
+            # batched path does.
+            full = logits.new_full((1, kept_columns.shape[0], logits.shape[-1]), float("-inf"))
+            full[:, kept_columns] = logits
+            logits = full
+        return logits
+
+    @staticmethod
+    def _drop_padding(
+        inputs_embeds: torch.Tensor, attention_mask: torch.Tensor, logits_to_keep: Union[int, torch.Tensor]
+    ) -> tuple[Optional[torch.Tensor], torch.Tensor]:
+        """Remove the padded tokens of a single-row call; return the kept columns (``None`` without padding)."""
+        if inputs_embeds.shape[0] != 1:
+            raise ValueError("A padded attention mask needs max_batch_size > 1 for more than one row.")
+        mask = attention_mask[:, -inputs_embeds.shape[1] :].bool()[0]
+        if bool(mask.all()):
+            return None, inputs_embeds
+        if not bool(mask.any()):
+            raise ValueError("The attention mask pads every token of this call.")
+        if isinstance(logits_to_keep, torch.Tensor):
+            raise NotImplementedError("A tensor logits_to_keep with a padded single-row prompt is not supported.")
+        return mask, inputs_embeds[:, mask]
 
 
 class MobilintQwen3_5ForCausalLM(MobilintQwen3_5PairDecoderMixin, MobilintGenerationMixin):
