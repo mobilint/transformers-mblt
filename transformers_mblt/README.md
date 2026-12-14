@@ -639,53 +639,20 @@ must be empty, so no file of an earlier build is uploaded with it.
 
 ### Qwen3.5
 
-Qwen3.5 needs Transformers 5.2 or later (`transformers.models.qwen3_5`); on older releases `register()` skips it.
-Two release kinds load through the Auto classes:
+Requires Transformers 5.2 or later and qbruntime 1.6.0 or later.
 
-| Release | `model_type` | Auto class | MXQs |
-| --- | --- | --- | --- |
-| Text only | `mobilint-qwen3_5_text` | `AutoModelForCausalLM` → `MobilintQwen3_5ForCausalLM` | language pair |
-| Static vision-language | `mobilint-qwen3_5` | `AutoModelForImageTextToText` → `MobilintQwen3_5ForConditionalGeneration` | language pair (`text_` prefix), vision (`vision_` prefix) |
+| Release | Auto class | MXQs |
+| --- | --- | --- |
+| Text only | `AutoModelForCausalLM` | language |
+| Static vision-language | `AutoModelForImageTextToText` | language, vision |
 
-The language model is one MXQ built with qbcompiler `--part pair` (MXQ v8, qbruntime 1.6.0 or later). It holds the
-`decode`, `prefill_128` and `prefill` variants over one KV cache, and qbruntime picks one from each call's token
-count, so prefill chunks (`npu_prefill_chunk_size`) and decode steps are the same `inputs_embeds` call. The Gated
-DeltaNet recurrent states and causal-convolution histories are `FixedTailCache` buffers on the device, not MXQ inputs
-or outputs:
+The language MXQ holds prefill and decode in one file and keeps the Gated DeltaNet recurrent state on the device, so
+beam search, assistant models and cropping a cache are not supported.
 
-- The model zeroes them with `reset_fixed_tail_cache_memory(cache_id)` whenever a cache row starts a new sequence
-  (cache length 0) or a forward runs without a cache.
-- Cache dumps and loads cover them, so a `MobilintCache` that loses its slot to another cache gets its state back
-  with its KV.
-- A state cannot be rewound: a cache row only grows from the length it was last written at. Beam search, assistant
-  models and cropping a cache are not supported.
-
-Loading checks the language MXQ: one `inputs_embeds` input of `hidden_size` width and at least one `FixedTailCache`
-buffer. An MXQ that exposes the states as inputs fails with a `ValueError`.
-
-A static vision-language release bakes the M-RoPE table of one prompt layout into the language MXQ, which reads it by
-KV slot, and compiles the vision MXQ for one image size. `config.json` carries the layout, with no defaults:
-
-- `static_image_size`: `[width, height]` of the vision MXQ (qbcompiler `--image-size`).
-- `static_image_token_offset` / `static_image_token_length`: the KV slots of the image placeholders. For 256x256
-  this is 64 tokens at 4, right after `<|im_start|>user\n<|vision_start|>`.
-
-`MobilintQwen3_5Processor` (from `AutoProcessor.from_pretrained`, which reads these fields from `config.json`) resizes
-every image to `static_image_size` and rejects video, more than one image per prompt, and resize overrides. The
-release's `preprocessor_config.json`, `video_preprocessor_config.json` and `tokenizer_config.json` omit
-`processor_class` (see the Hub proxy contract in `AGENTS.md`). Before it runs, the model rejects any row that starts a
-sequence without exactly the compiled placeholders at the compiled slots (a system prompt, text before the image, a
-text-only prompt), an image grid other than the compiled one, and image tokens in a row that continues a cached
-conversation: those prompts would run with wrong positions and no error. Follow-up turns of the same conversation
-continue the cache.
-
-The vision MXQ takes one image per call as the processor's patches `(1, N, in_channels * temporal_patch_size *
-patch_size**2)` and returns the merged embeddings; Qwen3.5 has no DeepStack. Dynamic releases (`is_dynamic=True`,
-RoPE as an MXQ input on both models) are detected from the MXQ signatures and raise `NotImplementedError` for now.
-
-The embedding table runs on the host from `model.language_model.embed_tokens.weight` (vision-language) or
-`model.embed_tokens.weight` (text only); the vision-language class ignores the other weights of an upstream
-checkpoint.
+A static vision-language release is compiled for one image size and one prompt layout, recorded in `config.json`
+(`static_image_size`, `static_image_token_offset`, `static_image_token_length`). Each prompt must start with exactly
+one image; the processor resizes it to `static_image_size`. Video, several images, a system prompt, text before the
+image and text-only prompts are rejected; use the text-only release for text. Dynamic releases are not supported yet.
 
 ### DFlash speculative decoding (Qwen3.5)
 
