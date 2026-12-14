@@ -53,7 +53,13 @@ from transformers.utils.generic import can_return_tuple, logging
 
 from ...utils.base_utils import PretrainedOnlyMixin
 from ...utils.cache_residency import bind_cacheless
-from ...utils.cache_utils import MobilintCache, default_row_slot
+from ...utils.cache_utils import (
+    MobilintCache,
+    MobilintLayer,
+    build_mobilint_cache_from_model,
+    cache_matches_backend_topology,
+    default_row_slot,
+)
 from ...utils.generation_utils import (
     MobilintGenerationMixin,
     build_loss_kwargs_dynamic,
@@ -104,6 +110,91 @@ class MobilintQwen3_5PreTrainedModel(Qwen3_5PreTrainedModel):
 # ----------------------------------------------------------------------
 
 
+class MobilintRecurrentStateLayer(MobilintLayer):
+    """A KV row whose slot also holds a recurrent state, which only moves forward.
+
+    ``state_length`` counts the tokens the on-device state has consumed for this sequence. It follows every write and
+    every restore of the slot (``reset``, ``load_cache_memory`` of a snapshot, ``load_cache_memory_from``,
+    ``fake_prefill``), but not ``set_seq_length``, which only moves the host cursor: a cursor below ``state_length``
+    is a rewind the state cannot follow.
+    """
+
+    def __init__(self, mxq_model: Any, cache_id: int = 0):
+        super().__init__(mxq_model, cache_id)
+        self.state_length = 0
+
+    def update_cache_position(self, cache_position: torch.Tensor):
+        super().update_cache_position(cache_position)
+        self.state_length = self._seen_tokens
+
+    def update_seen_tokens(self, num_new_seen_tokens: int):
+        super().update_seen_tokens(num_new_seen_tokens)
+        self.state_length = self._seen_tokens
+
+    def reset(self) -> None:
+        super().reset()
+        self.state_length = 0
+
+    def fake_prefill(self, seq_length: int) -> None:
+        super().fake_prefill(seq_length)
+        self.state_length = seq_length
+
+    def load_cache_memory(self):
+        super().load_cache_memory()
+        self.state_length = self._seen_tokens
+
+    def load_cache_memory_from(self, cache_dir: str):
+        super().load_cache_memory_from(cache_dir)
+        self.state_length = self._seen_tokens
+
+    def copy(self) -> "MobilintRecurrentStateLayer":
+        copied = super().copy()
+        layer = MobilintRecurrentStateLayer.__new__(MobilintRecurrentStateLayer)
+        layer.__dict__.update(copied.__dict__)
+        layer.state_length = self.state_length
+        return layer
+
+
+class MobilintRecurrentStateCache(MobilintCache):
+    """:class:`MobilintCache` whose rows are :class:`MobilintRecurrentStateLayer`, so rewinds can be refused."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self._use_recurrent_state_layers()
+
+    def _use_recurrent_state_layers(self) -> None:
+        self.layers = [
+            layer
+            if isinstance(layer, MobilintRecurrentStateLayer)
+            else MobilintRecurrentStateLayer(layer.mxq_model, layer.cache_id)
+            for layer in self.layers
+        ]
+        self.layer_classes = MobilintRecurrentStateLayer
+
+    def ensure_batch_size(self, batch_size: int) -> None:
+        super().ensure_batch_size(batch_size)
+        self._use_recurrent_state_layers()
+
+    def _empty_like(self, slots):
+        return MobilintRecurrentStateCache(list(self.mxq_models), per_model_batch=self.k_per_model, slots=slots)
+
+
+def refuse_recurrent_state_rewind(past_key_values: Optional[MobilintCache], batch_size: int) -> None:
+    """Raise if a row would continue from a cursor below the length its recurrent state already consumed."""
+    if past_key_values is None:
+        return
+    for row in range(batch_size):
+        layer = past_key_values.layers[row]
+        state_length = getattr(layer, "state_length", None)
+        cursor = layer.get_seq_length()
+        if state_length is not None and 0 < cursor < state_length:
+            raise ValueError(
+                f"Cache row {row} was moved back to {cursor} tokens, but its Gated DeltaNet recurrent state has "
+                f"consumed {state_length}; the state cannot be rewound. Restore a snapshot with "
+                "dump_cache_memory() / load_cache_memory(), or reset() the cache and run the prompt again."
+            )
+
+
 class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
     """Host side of the Qwen3.5 prefill/decode pair MXQ, shared by the text-only and vision-language releases.
 
@@ -150,6 +241,27 @@ class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
+
+    @classmethod
+    def get_mobilint_cache_cls(cls) -> type[MobilintCache]:
+        return MobilintRecurrentStateCache
+
+    def _get_cache(self, cache_implementation: str, batch_size: int, max_cache_len: int, *args) -> MobilintCache:
+        """The generation cache, built as :class:`MobilintRecurrentStateCache` so rewinds are refused."""
+        del cache_implementation, batch_size, max_cache_len, args
+        configured_batch_size = max(1, int(getattr(self.config, "max_batch_size", 1)))
+        cache = getattr(self, "_cache", None)
+        if (
+            not isinstance(cache, MobilintRecurrentStateCache)
+            or cache.batch_size < configured_batch_size
+            or not cache_matches_backend_topology(cache, self)
+        ):
+            self._cache = build_mobilint_cache_from_model(
+                self, configured_batch_size, cache_cls=MobilintRecurrentStateCache
+            )
+        else:
+            self._cache.reset()
+        return self._cache
 
     def _reset_recurrent_state_of_new_rows(self, past_key_values: Optional[MobilintCache], batch_size: int) -> None:
         """Zero the on-device recurrent state and convolution history of every row that starts a new sequence.
@@ -209,6 +321,7 @@ class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
             cache_position = torch.arange(
                 past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
             )
+        refuse_recurrent_state_rewind(past_key_values, int(inputs_embeds.shape[0]))
         self._reset_recurrent_state_of_new_rows(past_key_values, int(inputs_embeds.shape[0]))
         logits = self.llm_forward(
             inputs_embeds,

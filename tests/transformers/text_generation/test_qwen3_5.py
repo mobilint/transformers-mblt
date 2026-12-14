@@ -31,6 +31,7 @@ from tests.transformers._qwen3_5_reference import (  # noqa: E402
 )
 from transformers_mblt.models.qwen3_5 import modeling_qwen3_5  # noqa: E402
 from transformers_mblt.models.qwen3_5.configuration_qwen3_5 import MobilintQwen3_5TextConfig  # noqa: E402
+from transformers_mblt.models.qwen3_5.modeling_qwen3_5 import MobilintRecurrentStateCache  # noqa: E402
 from transformers_mblt.utils.cache_utils import MobilintCache  # noqa: E402
 
 
@@ -78,6 +79,32 @@ def test_left_padding_does_not_advance_the_recurrent_state(tmp_path) -> None:
     assert pair.calls[-1] == (0, 0, input_ids.shape[1])
     assert bool(torch.isneginf(logits[:, :2]).all())  # padded rows, as in the batched path
     torch.testing.assert_close(logits[:, 2:], expected)
+
+
+@pytest.mark.usefixtures("no_npu")
+def test_a_rewound_cache_is_refused_before_the_mxq_runs(tmp_path) -> None:
+    model, pair = _load_text(tmp_path, _text_reference())
+    cache = model._get_cache("", 1, 0)
+    assert isinstance(cache, MobilintRecurrentStateCache)
+
+    def run(tokens):
+        return model(input_ids=torch.tensor([tokens]), past_key_values=cache, logits_to_keep=1).logits[:, -1]
+
+    run([1, 50, 51, 52])
+    cache.dump_cache_memory()  # snapshot after 4 tokens
+    expected = run([60])
+
+    calls = len(pair.calls)
+    cache.set_seq_length(2)
+    with pytest.raises(ValueError, match="moved back to 2 tokens.*consumed 5"):
+        run([60])
+    assert len(pair.calls) == calls
+
+    # A snapshot restores the state with the KV, and a reset starts over: neither is a rewind.
+    cache.load_cache_memory()
+    torch.testing.assert_close(run([60]), expected)
+    cache.reset()
+    run([1, 50])
 
 
 @pytest.mark.usefixtures("no_npu")

@@ -132,8 +132,8 @@ description: >-
   recurrent states and convolution histories are on-device `FixedTailCache` buffers, not MXQ I/O.
   `MobilintQwen3_5PairDecoderMixin._reset_recurrent_state_of_new_rows` binds every row that starts a sequence (cache
   length 0, or no cache) and zeroes its slot with `reset_fixed_tail_cache_memory` before the first infer; residency
-  moves the state with the KV because cache dumps cover every cache buffer. Never let a row rewind (`cache_size`
-  below its written length): the state cannot follow. Static vision-language releases bake one prompt layout
+  moves the state with the KV because cache dumps cover every cache buffer. A row cannot rewind (`cache_size`
+  below its written length): `MobilintRecurrentStateCache` tracks each row's `state_length` and the forward refuses it. Static vision-language releases bake one prompt layout
   (`static_image_size`, `static_image_token_offset`, `static_image_token_length` in `config.json`, no defaults);
   `check_static_prompt_layout` rejects every other layout, including text-only prompts. The hardware-free tests run
   the classes against `tests/transformers/_qwen3_5_reference.py`, which computes the MXQs with a tiny upstream
