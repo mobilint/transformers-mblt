@@ -64,6 +64,7 @@ from ...utils.generation_utils import (
 )
 from ...utils.modeling_utils import MobilintModelMixin
 from ...utils.multi_slot_dispatch import _is_bindable_cache
+from ...utils.static_image_layout import check_static_image_slots
 from .configuration_qwen3_5 import MobilintQwen3_5Config, MobilintQwen3_5TextConfig, MobilintQwen3_5VisionConfig
 
 logger = logging.get_logger(__name__)
@@ -516,14 +517,6 @@ class MobilintQwen3_5Model(PretrainedOnlyMixin, MobilintQwen3_5PreTrainedModel, 
             )
 
 
-def _row_tokens(input_ids: torch.Tensor, attention_mask: Optional[torch.Tensor], row: int) -> torch.Tensor:
-    """The tokens of ``row`` that reach the NPU: padding is dropped, so a token's index is its KV slot offset."""
-    tokens = input_ids[row]
-    if attention_mask is not None and attention_mask.shape == input_ids.shape:
-        tokens = tokens[attention_mask[row].bool()]
-    return tokens
-
-
 class MobilintQwen3_5ForConditionalGeneration(
     PretrainedOnlyMixin,
     MobilintQwen3_5PreTrainedModel,
@@ -562,10 +555,8 @@ class MobilintQwen3_5ForConditionalGeneration(
         ``static_image_token_offset``; a row that continues a cached sequence must hold none. Every image must have the
         compiled grid. Without ``input_ids`` (``inputs_embeds`` only) the layout cannot be checked.
 
-        The static Qwen3-VL release has the same baked-table constraint but no such check (its processor and model
-        only guard video, several images per prompt and the image size). Qwen3.5 checks the slots because the release
-        records them (``static_image_token_*``, the same fields vllm-mblt checks at request admission), and the chat
-        template puts any system or tools turn before the image, which moves it off the compiled slots.
+        The slot check is shared with static Qwen3-VL (:func:`check_static_image_slots`); the chat template puts any
+        system or tools turn before the image, which moves it off the compiled slots.
         """
         config = self.config
         if image_grid_thw is not None:
@@ -576,35 +567,17 @@ class MobilintQwen3_5ForConditionalGeneration(
                         f"Image grid {grid} does not match the static release's grid {expected_grid} "
                         f"(static_image_size {config.static_image_size}). Use the processor of the same release."
                     )
-        if input_ids is None:
-            return
-        offset, length = config.static_image_token_offset, config.static_image_token_length
-        expected = torch.arange(offset, offset + length)
-        for row in range(int(input_ids.shape[0])):
-            tokens = _row_tokens(input_ids, attention_mask, row)
-            if bool((tokens == config.video_token_id).any()):
-                raise NotImplementedError("Video input needs a dynamic Qwen3.5 release.")
-            image_slots = (tokens == config.image_token_id).nonzero().reshape(-1).cpu()
-            start = 0 if past_key_values is None else past_key_values.get_seq_length(row)
-            if start > 0:
-                if image_slots.numel():
-                    raise ValueError(
-                        "A static Qwen3.5 release takes its image only at the start of a new conversation; this row "
-                        f"continues a cached sequence of {start} tokens and holds {image_slots.numel()} image tokens."
-                    )
-                continue
-            if image_slots.numel() != length or not torch.equal(image_slots, expected):
-                found = (
-                    "no image"
-                    if image_slots.numel() == 0
-                    else f"{image_slots.numel()} image tokens at slots {int(image_slots[0])}..{int(image_slots[-1])}"
-                )
-                raise ValueError(
-                    f"Row {row} does not match the static Qwen3.5 prompt layout: the language MXQ's RoPE table was "
-                    f"baked for {length} image tokens at KV slots [{offset}, {offset + length}) (one "
-                    f"{config.static_image_size[0]}x{config.static_image_size[1]} image first in the user turn, no "
-                    f"system prompt); got {found}. Text-only prompts and other layouts would run with wrong positions."
-                )
+        check_static_image_slots(
+            input_ids,
+            attention_mask,
+            past_key_values,
+            image_token_id=config.image_token_id,
+            video_token_id=config.video_token_id,
+            token_offset=config.static_image_token_offset,
+            token_length=config.static_image_token_length,
+            model_name="Qwen3.5",
+            image_description=f"{config.static_image_size[0]}x{config.static_image_size[1]} image",
+        )
 
     @with_mobilint_generation_signature(
         Qwen3_5ForConditionalGeneration.forward,
