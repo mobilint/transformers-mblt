@@ -685,8 +685,7 @@ RoPE as an MXQ input on both models) are detected from the MXQ signatures and ra
 
 The embedding table runs on the host from `model.language_model.embed_tokens.weight` (vision-language) or
 `model.embed_tokens.weight` (text only); the vision-language class ignores the other weights of an upstream
-checkpoint. Keep `"torch_dtype": "float32"` in `config.json` so the image embeddings are not narrowed when they are scattered
-into `inputs_embeds`.
+checkpoint.
 
 ### DFlash speculative decoding (Qwen3.5)
 
