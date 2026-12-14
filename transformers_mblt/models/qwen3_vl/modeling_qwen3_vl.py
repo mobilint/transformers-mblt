@@ -37,6 +37,7 @@ from ...utils.generation_utils import (
     with_mobilint_generation_signature,
 )
 from ...utils.modeling_utils import MobilintModelMixin
+from ...utils.static_image_layout import check_static_image_slots
 from .configuration_qwen3_vl import (
     MobilintQwen3VLConfig,
     MobilintQwen3VLTextConfig,
@@ -2065,6 +2066,42 @@ class MobilintQwen3VLForConditionalGeneration(
     def get_cache_mxq_model(self):
         return self.model.language_model.get_mxq_model()
 
+    def check_static_prompt_layout(
+        self,
+        input_ids: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor] = None,
+        past_key_values: Optional[Any] = None,
+    ) -> None:
+        """Reject prompts whose image is not where a static release's language MXQ baked its M-RoPE table.
+
+        Static releases record the compiled layout as ``static_image_token_offset`` / ``static_image_token_length``
+        in ``config.json`` (the fields vllm-mblt checks too). Releases that do not record it are not checked: the
+        layout they were traced with is not known, so the check warns once instead of guessing.
+        """
+        config = self.config
+        if getattr(config, "is_dynamic", getattr(config, "dynamic_vision", False)):
+            return
+        offset = getattr(config, "static_image_token_offset", None)
+        length = getattr(config, "static_image_token_length", None)
+        if offset is None or length is None:
+            logger.warning_once(
+                "This static Qwen3-VL release does not record static_image_token_offset / static_image_token_length "
+                "in config.json, so prompt layouts are not checked. Put the image first in the user turn, with no "
+                "system prompt, as the language MXQ was compiled."
+            )
+            return
+        check_static_image_slots(
+            input_ids,
+            attention_mask,
+            past_key_values,
+            image_token_id=config.image_token_id,
+            video_token_id=getattr(config, "video_token_id", None),
+            token_offset=int(offset),
+            token_length=int(length),
+            model_name="Qwen3-VL",
+            image_description="image of the compiled size",
+        )
+
     def _get_cache(
         self,
         cache_implementation: str,
@@ -2163,6 +2200,7 @@ class MobilintQwen3VLForConditionalGeneration(
         loss_only_kwargs = pop_loss_only_kwargs(kwargs)
 
         cache = kwargs.get("past_key_values")
+        self.check_static_prompt_layout(kwargs.get("input_ids"), kwargs.get("attention_mask"), cache)
         if getattr(getattr(self.model, "language_model", None), "_uses_rope_input", False):
             # A text MXQ that takes RoPE as an input reads the positions; a static one keeps its own.
             require_positions_for_joined_rows(cache, kwargs.get("position_ids"))

@@ -117,6 +117,9 @@ description: >-
   compatibility alias) pairs the vision MXQ, text
   MXQ, and processor. Dynamic releases accept video and per-prompt multi-image; static releases
   reject both with `NotImplementedError`. Batched single-image prompts are always allowed.
+  Static releases whose `config.json` records `static_image_token_offset` / `static_image_token_length` reject
+  other prompt layouts through the shared `utils/static_image_layout.py::check_static_image_slots`; releases
+  without them warn once instead of guessing a layout.
   `sync_dynamic_vision_from_model()` is only needed when a runtime `vision_mxq_path=` override
   diverges from the shipped config. Full contract, override flow, and `vision_output_order`
   handling (including `MBLT_VISION_OUTPUT_ORDER` env override) live in

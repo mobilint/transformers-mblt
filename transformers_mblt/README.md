@@ -203,8 +203,10 @@ for older artifacts and callers:
   in the text decoder. Supports single-image, per-prompt multi-image, and video inputs.
 - `is_dynamic=False` (static-vision release): the text decoder has a baked M-RoPE layout.
   Each prompt must put its image at the position used when compiling that MXQ, including in batched
-  prompts (`[[img_1], [img_2], ...]`). The processor does not verify this position against the MXQ;
-  a different layout can produce incorrect results. Video and per-prompt multi-image inputs are rejected.
+  prompts (`[[img_1], [img_2], ...]`). When `config.json` records that position
+  (`static_image_token_offset`, `static_image_token_length`), the model rejects other layouts, such as a
+  system prompt or text before the image; otherwise it warns once. Video and per-prompt multi-image inputs
+  are rejected.
 
 `AutoProcessor.from_pretrained` reads `config.is_dynamic` from the shipped `config.json` and
 mirrors it onto `MobilintQwen3VLProcessor` and its video processor. Older configs that only carry

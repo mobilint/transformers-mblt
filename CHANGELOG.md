@@ -4,6 +4,10 @@
 
 ### Added
 
+- Static Qwen3-VL releases whose `config.json` records `static_image_token_offset` and
+  `static_image_token_length` (as `mobilint/Qwen3-VL-2B-Instruct-static-256x256-Batch16-aries-rb` does) reject
+  prompts whose image placeholders are not at those KV slots, such as a system prompt or text before the image, instead
+  of running them with wrong positions. Releases without the fields log a warning once.
 - DFlash speculative decoding for Qwen3.5 (`mobilint-qwen3_5-dflash`): `MobilintQwen3_5DFlashForCausalLM` pairs a
   Qwen3.5 target MXQ with a DFlash block-draft MXQ. The draft proposes 15 tokens per call from eight target layers'
   outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length
