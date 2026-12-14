@@ -205,6 +205,7 @@ def test_vl_config_roundtrip_keeps_release_and_backend_fields(tmp_path) -> None:
 def _static_processor(monkeypatch: pytest.MonkeyPatch) -> tuple[MobilintQwen3_5Processor, list]:
     processor = object.__new__(MobilintQwen3_5Processor)
     processor.image_token = "<|image_pad|>"
+    processor.image_processor = SimpleNamespace(patch_size=16, temporal_patch_size=2, merge_size=2)
     processor.configure_release(SimpleNamespace(is_dynamic=False, static_image_size=[256, 192]))
     seen: list = []
 
@@ -223,6 +224,70 @@ def test_static_processor_resizes_every_image_to_the_compiled_size(monkeypatch) 
     images = [Image.new("RGB", (640, 480)), np.zeros((3, 100, 50), dtype=np.float32)]
     processor(images=images, text=["<|image_pad|> a", "<|image_pad|> b"])
     assert [image.size for image in seen[0]] == [(256, 192), (256, 192)]
+
+
+# The guards below mirror the static Qwen3-VL processor tests (test_qwen3_vl_multi_image_hard_fail,
+# test_qwen3_vl_video_hard_fail, test_qwen3_vl_static_resize_override_hard_fail,
+# test_qwen3_vl_structural_override_reject).
+
+
+def _chat(images: int) -> list[dict]:
+    return [{"role": "user", "content": [{"type": "image"}] * images + [{"type": "text", "text": "q"}]}]
+
+
+@pytest.mark.parametrize(
+    ("text", "index"),
+    [
+        ("<|image_pad|><|image_pad|>", 0),
+        (["<|image_pad|> a", "<|image_pad|><|image_pad|> b"], 1),
+        ([["<|image_pad|>", "x"], ["<|image_pad|>", "<|image_pad|>"]], 1),
+        ([_chat(1), _chat(2)], 1),
+    ],
+)
+def test_static_processor_rejects_several_images_in_one_prompt(monkeypatch, text, index) -> None:
+    from PIL import Image
+
+    processor, seen = _static_processor(monkeypatch)
+    with pytest.raises(NotImplementedError, match=f"Prompt {index} holds 2 images"):
+        processor(images=[Image.new("RGB", (8, 8))] * 3, text=text)
+    assert seen == []  # rejected before the upstream processor runs
+
+
+@pytest.mark.parametrize("text", [["<|image_pad|> a", "<|image_pad|> b"], [_chat(1), _chat(1)], _chat(1)])
+def test_static_processor_accepts_one_image_per_prompt(monkeypatch, text) -> None:
+    from PIL import Image
+
+    processor, seen = _static_processor(monkeypatch)
+    processor(images=[[Image.new("RGB", (8, 8))], [Image.new("RGB", (8, 8))]], text=text)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("scope", ["top", "images_kwargs"])
+@pytest.mark.parametrize(("field", "value"), [("size", {"shortest_edge": 1}), ("min_pixels", 1), ("max_pixels", 1)])
+def test_static_processor_rejects_resize_overrides(monkeypatch, scope, field, value) -> None:
+    from PIL import Image
+
+    processor, seen = _static_processor(monkeypatch)
+    kwargs = {field: value} if scope == "top" else {"images_kwargs": {field: value}}
+    with pytest.raises(ValueError, match=field):
+        processor(images=Image.new("RGB", (8, 8)), text="<|image_pad|>", **kwargs)
+    with pytest.raises(ValueError, match="do_resize"):
+        processor(images=Image.new("RGB", (8, 8)), text="<|image_pad|>", do_resize=False)
+    processor(images=Image.new("RGB", (8, 8)), text="<|image_pad|>", do_resize=True, size=None)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("field", ["patch_size", "temporal_patch_size", "merge_size"])
+def test_static_processor_rejects_structural_overrides_unless_equal(monkeypatch, field) -> None:
+    from PIL import Image
+
+    processor, seen = _static_processor(monkeypatch)
+    shipped = getattr(processor.image_processor, field)
+    with pytest.raises(ValueError, match=field):
+        processor(images=Image.new("RGB", (8, 8)), text="<|image_pad|>", images_kwargs={field: shipped * 2})
+    kwargs = {field: shipped, "images_kwargs": {field: None}}
+    processor(images=Image.new("RGB", (8, 8)), text="<|image_pad|>", **kwargs)
+    assert len(seen) == 1 and field not in kwargs["images_kwargs"]
 
 
 def test_static_processor_rejects_what_the_release_cannot_serve(monkeypatch) -> None:

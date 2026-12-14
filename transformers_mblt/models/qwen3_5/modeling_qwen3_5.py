@@ -561,6 +561,11 @@ class MobilintQwen3_5ForConditionalGeneration(
         A row that starts a new sequence must hold exactly ``static_image_token_length`` image placeholders at
         ``static_image_token_offset``; a row that continues a cached sequence must hold none. Every image must have the
         compiled grid. Without ``input_ids`` (``inputs_embeds`` only) the layout cannot be checked.
+
+        The static Qwen3-VL release has the same baked-table constraint but no such check (its processor and model
+        only guard video, several images per prompt and the image size). Qwen3.5 checks the slots because the release
+        records them (``static_image_token_*``, the same fields vllm-mblt checks at request admission), and the chat
+        template puts any system or tools turn before the image, which moves it off the compiled slots.
         """
         config = self.config
         if image_grid_thw is not None:

@@ -19,6 +19,8 @@ from transformers.models.auto.configuration_auto import AutoConfig
 from transformers.models.auto.processing_auto import AutoProcessor
 from transformers.models.qwen3_vl.processing_qwen3_vl import Qwen3VLProcessor
 
+
+from ..qwen3_vl.processing_qwen3_vl import _per_prompt_image_counts
 from .configuration_qwen3_5 import MobilintQwen3_5Config
 
 # Loading kwargs that select which artifact ``from_pretrained`` reads; the config must come from the same one.
@@ -35,16 +37,10 @@ _HF_LOADING_KWARGS = (
     "code_revision",
 )
 
-# Image-processor kwargs that would resize again after the static resize and break the compiled grid.
-_STATIC_RESIZE_OVERRIDES = (
-    "size",
-    "min_pixels",
-    "max_pixels",
-    "do_resize",
-    "patch_size",
-    "temporal_patch_size",
-    "merge_size",
-)
+# As in the static Qwen3-VL processor: resize kwargs would resize again after the static resize, and the structural
+# kwargs are compiled into the vision MXQ (a value equal to the shipped one is accepted).
+_STATIC_RESIZE_OVERRIDES = ("size", "min_pixels", "max_pixels")
+_STRUCTURAL_VISION_KWARGS = ("patch_size", "temporal_patch_size", "merge_size")
 
 
 def resize_to_static_image_size(image: Any, size: Sequence[int]) -> Any:
@@ -93,16 +89,24 @@ class MobilintQwen3_5Processor(Qwen3VLProcessor):
         self.static_image_size = None if size is None else (int(size[0]), int(size[1]))
 
     def _check_static_request(self, images: Any, text: Any, videos: Any, kwargs: dict) -> None:
+        """The static Qwen3-VL processor's guards, at the same layer: video, several images in one prompt, and
+        resize or structural overrides are rejected before the upstream processor runs."""
         if videos is not None:
             raise NotImplementedError("Video input needs a dynamic Qwen3.5 release; this release is static.")
-        scopes = [kwargs] + [kwargs[key] for key in ("images_kwargs",) if isinstance(kwargs.get(key), dict)]
+        nested = kwargs.get("images_kwargs")
+        scopes = [kwargs, nested] if isinstance(nested, dict) else [kwargs]
         for scope in scopes:
             for name in _STATIC_RESIZE_OVERRIDES:
-                if name in scope and scope[name] is not None and not (name == "do_resize" and scope[name]):
-                    raise ValueError(
-                        f"Image {name}={scope[name]!r} cannot override the static Qwen3.5 release's image size "
-                        f"{self.static_image_size}: the vision MXQ is compiled for that size only."
-                    )
+                if scope.get(name) is not None:
+                    self._raise_static_override(name, scope[name])
+            if scope.get("do_resize") is False:
+                self._raise_static_override("do_resize", False)
+            for name in _STRUCTURAL_VISION_KWARGS:
+                if name not in scope:
+                    continue
+                if scope[name] is not None and scope[name] != getattr(self.image_processor, name, None):
+                    self._raise_static_override(name, scope[name])
+                scope.pop(name)
         if images is None:
             return
         if self.static_image_size is None:
@@ -110,13 +114,18 @@ class MobilintQwen3_5Processor(Qwen3VLProcessor):
                 "This processor has no static_image_size; load it with from_pretrained() from the release or call "
                 "configure_release(config)."
             )
-        texts = [text] if isinstance(text, str) else list(text or [])
-        for index, prompt in enumerate(texts):
-            count = prompt.count(self.image_token) if isinstance(prompt, str) else 0
+        # Shared with Qwen3-VL: counts placeholders per prompt for strings, pre-tokenized and chat-message input.
+        for index, count in enumerate(_per_prompt_image_counts(text, self.image_token)):
             if count > 1:
                 raise NotImplementedError(
                     f"Prompt {index} holds {count} images; a static Qwen3.5 release takes one image per prompt."
                 )
+
+    def _raise_static_override(self, name: str, value: Any) -> None:
+        raise ValueError(
+            f"Image {name}={value!r} cannot override the static Qwen3.5 release's image size "
+            f"{self.static_image_size}: the vision MXQ is compiled for that size only."
+        )
 
     def __call__(self, images=None, text=None, videos=None, **kwargs):
         if not self.is_dynamic:
