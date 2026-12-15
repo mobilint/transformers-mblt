@@ -145,6 +145,8 @@ Ownership boundary:
   and are excluded from Ruff for now.
 - Catch specific exceptions and give recovery-oriented messages. Install hints name
   `transformers-mblt`, not `mblt-model-zoo[transformers]`.
+- Qwen3.5's temporary `vision_output_r1_path` opt-in transforms raw vision outputs only; text remains offline-rotated
+  in `model.safetensors`. Leave it unset for already-folded vision MXQs (see the API reference's Qwen3.5 section).
 - Keep `README.md`, `transformers_mblt/README.md`, CLI `--help` text, and this guide synchronized
   when a public API, CLI option, dependency, or ownership boundary changes.
 

@@ -637,6 +637,30 @@ weights, the tokenizer files, the proxy and the model card (measured sections fr
 `core_mode: single`. The card's licence comes from the snapshot's model card, or `--license`. The output folder
 must be empty, so no file of an earlier build is uploaded with it.
 
+### Qwen3.5
+
+Requires Transformers 5.2 or later and qbruntime 1.6.0 or later.
+
+| Release | Auto class | MXQs |
+| --- | --- | --- |
+| Text only | `AutoModelForCausalLM` | language |
+| Static vision-language | `AutoModelForImageTextToText` | language, vision |
+
+The language MXQ holds prefill and decode in one file and keeps the Gated DeltaNet recurrent state on the device, so
+beam search, assistant models and cropping a cache are not supported.
+
+A static vision-language release is compiled for one image size and one prompt layout, recorded in `config.json`
+(`static_image_size`, `static_image_token_offset`, `static_image_token_length`). Each prompt must start with exactly
+one image; the processor resizes it to `static_image_size`. Video, several images, a system prompt, text before the
+image and text-only prompts are rejected; use the text-only release for text. Dynamic releases are not supported yet.
+
+For a raw-vision MXQ paired with an offline-rotated FP32 text table, the temporary opt-in
+`vision_output_r1_path` (`vision_config.output_r1_path`) selects a data-only finite float64 `.npy` matrix of shape
+`(out_hidden_size, out_hidden_size)`. Its path is absolute or relative to the same Model snapshot/revision.
+Each image's MXQ output alone is transformed once on CPU as FP64 `V @ R` → FP32. Text lookup and decoder inputs
+are not rotated. Leave this field unset for a vision MXQ already folded into the text table's basis, to avoid
+rotating its output twice. Keep the packaged text table and its loading dtype FP32.
+
 ### DFlash speculative decoding (Qwen3.5)
 
 `MobilintQwen3_5DFlashForCausalLM` (`model_type` `mobilint-qwen3_5-dflash`, `AutoModelForCausalLM`) pairs a Qwen3.5

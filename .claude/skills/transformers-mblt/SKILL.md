@@ -128,6 +128,18 @@ description: >-
   A static (single-input) vision MXQ ships in one of two layouts, detected by width in
   `_resolve_static_input_layout`: folded `(1, N, 1536)` from qbcompiler 1.4 (`vision` part
   without side inputs) or legacy repreprocessed `(1024, 64, 6)`. Keep both paths.
+- Qwen3.5 contract (`models/qwen3_5`): the language model is one qbcompiler `--part pair` MXQ whose Gated DeltaNet
+  recurrent states and convolution histories are on-device `FixedTailCache` buffers, not MXQ I/O.
+  `MobilintQwen3_5PairDecoderMixin._reset_recurrent_state_of_new_rows` binds every row that starts a sequence (cache
+  length 0, or no cache) and zeroes its slot with `reset_fixed_tail_cache_memory` before the first infer; residency
+  moves the state with the KV because cache dumps cover every cache buffer. A row cannot rewind (`cache_size`
+  below its written length): `MobilintRecurrentStateCache` tracks each row's `state_length` and the forward refuses it. Static vision-language releases bake one prompt layout
+  (`static_image_size`, `static_image_token_offset`, `static_image_token_length` in `config.json`, no defaults);
+  `check_static_prompt_layout` rejects every other layout, including text-only prompts. The hardware-free tests run
+  the classes against `tests/transformers/_qwen3_5_reference.py`, which computes the MXQs with a tiny upstream
+  Qwen3.5 and fails on a sequence started without a reset; keep greedy output equal to upstream.
+  Its temporary `vision_output_r1_path` transforms raw vision outputs only; keep text offline-rotated and leave the
+  opt-in unset for already-folded vision (see the API reference's Qwen3.5 section).
 - Mixture-of-Experts contract (Qwen3-MoE): `MobilintMixtureOfExpertsConfigMixin` /
   `MobilintMixtureOfExpertsModelMixin` / `MobilintMixtureOfExpertsGenerationMixin` /
   `MobilintMixtureOfExpertsCache` pair like the EAGLE-3 mixins, and
