@@ -10,6 +10,8 @@
   of running them with wrong positions. Releases without the fields log a warning once.
 - Qwen3.5 (Transformers 5.2+, qbruntime 1.6.0+): `MobilintQwen3_5ForCausalLM` for text-only releases and
   `MobilintQwen3_5ForConditionalGeneration` for static vision-language releases. Dynamic releases are not supported yet.
+- Qwen3.5 raw-vision packages may opt into `vision_output_r1_path` to transform only vision MXQ outputs into the
+  offline-rotated text table's basis. Already-folded vision releases and all text/decoder paths stay unchanged.
 - DFlash speculative decoding for Qwen3.5 (`mobilint-qwen3_5-dflash`): `MobilintQwen3_5DFlashForCausalLM` pairs a
   Qwen3.5 target MXQ with a DFlash block-draft MXQ. The draft proposes 15 tokens per call from eight target layers'
   outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length

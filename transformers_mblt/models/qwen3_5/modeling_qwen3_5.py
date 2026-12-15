@@ -32,6 +32,7 @@ the language model already receives.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Any, Optional, Union, cast
 
 import numpy as np
@@ -50,6 +51,7 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5PreTrainedModel,
 )
 from transformers.utils.generic import can_return_tuple, logging
+from transformers.utils.hub import cached_file
 
 from ...utils.base_utils import PretrainedOnlyMixin
 from ...utils.cache_residency import bind_cacheless
@@ -506,7 +508,47 @@ class MobilintQwen3_5VisionModel(MobilintModelMixin, MobilintQwen3_5PreTrainedMo
     def spatial_merge_size(self) -> int:
         return int(self.config.spatial_merge_size)
 
+    def _get_output_r1_matrix(self) -> Optional[torch.Tensor]:
+        """Load the opt-in raw-vision output transform; text embeddings are already packaged in that basis."""
+        path = getattr(self.config, "output_r1_path", None)
+        if path is None:
+            return None
+        if not isinstance(path, str) or not path:
+            raise ValueError("vision_output_r1_path must name a data-only float64 .npy matrix.")
+        if getattr(self, "_output_r1_loaded_path", None) == path:
+            return self._output_r1_matrix
+        matrix_path = Path(path)
+        if not matrix_path.is_absolute():
+            if ".." in matrix_path.parts or "://" in path:
+                raise ValueError("vision_output_r1_path must be relative to the Model snapshot or an absolute file.")
+            matrix_path = Path(
+                cached_file(
+                    self.config.name_or_path, path,
+                    revision=getattr(self.npu_backend, "revision", None),
+                    _commit_hash=getattr(self.npu_backend, "_commit_hash", None),
+                )
+            )
+        hidden_size = int(self.config.out_hidden_size)
+        if matrix_path.suffix != ".npy" or matrix_path.stat().st_size > hidden_size * hidden_size * 8 + 4096:
+            raise ValueError("vision_output_r1_path requires a data-only float64 .npy matrix; no pickle/JIT loading.")
+        with matrix_path.open("rb") as matrix_file:
+            if matrix_file.read(6) != b"\x93NUMPY":
+                raise ValueError("vision_output_r1_path requires a data-only NumPy matrix.")
+        loaded = np.load(matrix_path, allow_pickle=False, mmap_mode="r", max_header_size=4096)
+        if loaded.shape != (hidden_size, hidden_size) or loaded.dtype != np.float64:
+            raise ValueError(
+                f"Vision output R1 must be float64 ({hidden_size}, {hidden_size}); got {loaded.shape}/{loaded.dtype}."
+            )
+        matrix_array = np.array(loaded, copy=True, order="C")
+        if not bool(np.isfinite(matrix_array).all()):
+            raise ValueError("Vision output R1 must contain only finite values.")
+        with torch.device("cpu"):
+            self._output_r1_matrix = torch.from_numpy(matrix_array)
+        self._output_r1_loaded_path = path
+        return self._output_r1_matrix
+
     def launch(self) -> None:
+        self._get_output_r1_matrix()  # Refuse malformed sidecars before launching or inferring the vision MXQ.
         super().launch()
         self._bind_vision_mxq()
 
@@ -535,6 +577,7 @@ class MobilintQwen3_5VisionModel(MobilintModelMixin, MobilintQwen3_5PreTrainedMo
                 f"The static vision MXQ was compiled for {self.static_patch_count} patches; the image has {count}. "
                 "Load the processor of the same release, which resizes every image to the compiled size."
             )
+        output_r1 = self._get_output_r1_matrix()
         folded = patches.detach().to(torch.float32).cpu().numpy().reshape(1, count, self.fold_width)
         outputs = self.get_mxq_model().infer([np.ascontiguousarray(folded)])
         if outputs is None:
@@ -544,7 +587,12 @@ class MobilintQwen3_5VisionModel(MobilintModelMixin, MobilintQwen3_5PreTrainedMo
         expected = count // self.spatial_merge_size**2
         if embeds.shape[0] != expected:
             raise ValueError(f"Vision MXQ returned {embeds.shape[0]} image embeddings; expected {expected}.")
-        return torch.from_numpy(embeds.copy())
+        image_embeds = torch.from_numpy(embeds.copy())
+        if output_r1 is not None:
+            if image_embeds.dtype != torch.float32:
+                raise ValueError("Vision output R1 requires float32 MXQ output before transformation.")
+            image_embeds = (image_embeds.double() @ output_r1).float()
+        return image_embeds
 
     def forward(self, hidden_states: torch.Tensor, grid_thw: torch.Tensor, **kwargs: Any):
         """Encode every image of ``hidden_states`` ``(sum N_i, fold_width)``; one MXQ call per image.

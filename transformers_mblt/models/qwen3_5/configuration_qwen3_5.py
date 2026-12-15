@@ -43,8 +43,9 @@ class MobilintQwen3_5VisionConfig(MobilintConfigMixin, Qwen3_5VisionConfig):
     model_type = "mobilint-qwen3_5_vision"
 
     @wraps(Qwen3_5VisionConfig.__init__)
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, output_r1_path: Optional[str] = None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.output_r1_path = output_r1_path
 
 
 class MobilintQwen3_5Config(MobilintVisionTextConfigMixin, Qwen3_5Config):
@@ -76,6 +77,7 @@ class MobilintQwen3_5Config(MobilintVisionTextConfigMixin, Qwen3_5Config):
         static_image_size: Optional[Sequence[int]] = None,
         static_image_token_offset: Optional[int] = None,
         static_image_token_length: Optional[int] = None,
+        vision_output_r1_path: Optional[str] = None,
         **kwargs,
     ):
         # Pop ``text_*`` / ``vision_*`` NPU keys first: the upstream init can touch the prefixed properties before
@@ -90,6 +92,16 @@ class MobilintQwen3_5Config(MobilintVisionTextConfigMixin, Qwen3_5Config):
         self.static_image_size = None if static_image_size is None else [int(v) for v in static_image_size]
         self.static_image_token_offset = None if static_image_token_offset is None else int(static_image_token_offset)
         self.static_image_token_length = None if static_image_token_length is None else int(static_image_token_length)
+        if vision_output_r1_path is not None:
+            self.vision_output_r1_path = vision_output_r1_path
+
+    @property
+    def vision_output_r1_path(self) -> Optional[str]:
+        return self.vision_config.output_r1_path
+
+    @vision_output_r1_path.setter
+    def vision_output_r1_path(self, value: Optional[str]) -> None:
+        self.vision_config.output_r1_path = value
 
     def static_image_grid_thw(self) -> list[int]:
         """``[t, h, w]`` patch grid the processor produces for one ``static_image_size`` image."""

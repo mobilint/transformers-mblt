@@ -113,6 +113,66 @@ def test_static_vl_greedy_generation_matches_upstream(tmp_path) -> None:
     assert pair.resets == [0, 0]
 
 
+@pytest.mark.usefixtures("no_npu")
+def test_vision_output_r1_rotates_each_image_once_without_changing_text(tmp_path) -> None:
+    reference = _vl_reference()
+    inputs = _vl_inputs([10, 11])
+    _save_vl_release(tmp_path, reference)
+    config = AutoConfig.from_pretrained(tmp_path, vision_output_r1_path="r1.npy")
+    config.save_pretrained(tmp_path)
+    hidden = config.vision_config.out_hidden_size
+    rotation, _ = torch.linalg.qr(torch.randn(hidden, hidden, dtype=torch.float64))
+    np.save(tmp_path / "r1.npy", rotation.numpy(), allow_pickle=False)
+    model, pair, _ = _load_vl(tmp_path, reference, inputs)
+    original_table = model.get_input_embeddings().weight.detach().clone()
+    raw_outputs = []
+
+    class RawVision:
+        def infer(self, values):
+            raw = np.arange(64 * hidden, dtype=np.float32).reshape(1, 64, hidden) / 37 + len(raw_outputs)
+            raw_outputs.append(raw.copy())
+            return [raw]
+
+    model.model.visual.npu_backend = FakeBackend(RawVision())
+    result = model.model.visual(
+        torch.cat([inputs["pixel_values"], inputs["pixel_values"]]), torch.tensor([GRID, GRID])
+    ).pooler_output
+    expected = torch.cat([(torch.from_numpy(raw[0]).double() @ rotation).float() for raw in raw_outputs])
+    torch.testing.assert_close(result, expected, rtol=0, atol=0)
+    assert result.dtype == torch.float32
+    assert len(raw_outputs) == 2
+    torch.testing.assert_close(model.get_input_embeddings().weight, original_table, rtol=0, atol=0)
+    assert pair.calls == []
+    assert model.config.vision_output_r1_path == "r1.npy"
+    assert model.config.vision_config.output_r1_path == "r1.npy"
+
+
+@pytest.mark.usefixtures("no_npu")
+@pytest.mark.parametrize("problem", ["missing", "shape", "dtype", "nonfinite"])
+def test_vision_output_r1_refuses_invalid_matrix_before_backend_launch(tmp_path, monkeypatch, problem) -> None:
+    from transformers_mblt._npu import MobilintNPUBackend
+
+    reference = _vl_reference()
+    _save_vl_release(tmp_path, reference)
+    config = AutoConfig.from_pretrained(tmp_path, vision_output_r1_path="r1.npy")
+    config.save_pretrained(tmp_path)
+    hidden = config.vision_config.out_hidden_size
+    matrix = np.eye(hidden, dtype=np.float64)
+    if problem == "shape":
+        matrix = matrix[:, :-1]
+    elif problem == "dtype":
+        matrix = matrix.astype(np.float32)
+    elif problem == "nonfinite":
+        matrix[0, 0] = np.nan
+    if problem != "missing":
+        np.save(tmp_path / "r1.npy", matrix, allow_pickle=False)
+    launched = []
+    monkeypatch.setattr(MobilintNPUBackend, "launch", lambda self: launched.append(self))
+    with pytest.raises((OSError, ValueError)):
+        AutoModelForImageTextToText.from_pretrained(tmp_path)
+    assert launched == []
+
+
 def _left_padded(inputs: dict, count: int) -> dict:
     padded = dict(inputs)
     for key, fill in (("input_ids", 0), ("attention_mask", 0), ("mm_token_type_ids", 0)):

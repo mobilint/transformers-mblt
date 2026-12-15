@@ -138,6 +138,8 @@ description: >-
   `check_static_prompt_layout` rejects every other layout, including text-only prompts. The hardware-free tests run
   the classes against `tests/transformers/_qwen3_5_reference.py`, which computes the MXQs with a tiny upstream
   Qwen3.5 and fails on a sequence started without a reset; keep greedy output equal to upstream.
+  Its temporary `vision_output_r1_path` transforms raw vision outputs only; keep text offline-rotated and leave the
+  opt-in unset for already-folded vision (see the API reference's Qwen3.5 section).
 - Mixture-of-Experts contract (Qwen3-MoE): `MobilintMixtureOfExpertsConfigMixin` /
   `MobilintMixtureOfExpertsModelMixin` / `MobilintMixtureOfExpertsGenerationMixin` /
   `MobilintMixtureOfExpertsCache` pair like the EAGLE-3 mixins, and
