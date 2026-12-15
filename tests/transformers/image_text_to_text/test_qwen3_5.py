@@ -113,63 +113,6 @@ def test_static_vl_greedy_generation_matches_upstream(tmp_path) -> None:
     assert pair.resets == [0, 0]
 
 
-@pytest.mark.usefixtures("no_npu")
-def test_spin_r1_rotates_fp32_vision_and_each_decode_once(tmp_path) -> None:
-    reference = _vl_reference()
-    inputs = _vl_inputs([10, 11, 12, 4, 3])
-    hidden_size = int(reference.config.text_config.hidden_size)
-    rotation, _ = torch.linalg.qr(
-        torch.randn(hidden_size, hidden_size, dtype=torch.float64, generator=torch.Generator().manual_seed(7))
-    )
-    np.save(tmp_path / "r1.npy", rotation.numpy(), allow_pickle=False)
-    config = MobilintQwen3_5Config(
-        **tiny_vl_config_kwargs(),
-        **STATIC_FIELDS,
-        text_spin_r1_path="r1.npy",
-        text_spin_r1_input_basis="unrotated_float32",
-    )
-    config.save_pretrained(tmp_path)
-    original_table = reference.model.language_model.embed_tokens.weight.detach().to(torch.bfloat16)
-    save_file({"model.language_model.embed_tokens.weight": original_table}, str(tmp_path / "model.safetensors"))
-    model = AutoModelForImageTextToText.from_pretrained(str(tmp_path), torch_dtype=torch.bfloat16)
-
-    class RotatedPair(ReferencePairMxq):
-        def infer(self, values, *args, **kwargs):
-            received = torch.from_numpy(np.asarray(values[0]).copy()).reshape(1, -1, hidden_size)
-            self.received.append(received)
-            restored = (received.double() @ rotation.T).float().numpy()
-            return super().infer([restored], *args, **kwargs)
-
-    class RecordedVision(ReferenceVisionMxq):
-        def infer(self, values, *args):
-            outputs = super().infer(values, *args)
-            self.received_output = torch.from_numpy(outputs[0].copy())
-            return outputs
-
-    pair = RotatedPair(
-        reference.model.language_model,
-        reference.lm_head,
-        baked_position_table(reference, inputs["input_ids"], inputs["image_grid_thw"], 512),
-    )
-    pair.received = []
-    vision = RecordedVision(reference.model.visual, GRID, 1536)
-    model.model.language_model.npu_backend = FakeBackend(pair)
-    model.model.visual.npu_backend = FakeBackend(vision)
-    first = model(**inputs, use_cache=True, logits_to_keep=1)
-    raw = torch.nn.functional.embedding(inputs["input_ids"], original_table).float()
-    raw[inputs["input_ids"] == IMAGE_TOKEN_ID] = vision.received_output.reshape(-1, hidden_size)
-    assert bool((vision.received_output != vision.received_output.bfloat16().float()).any())
-    torch.testing.assert_close(pair.received[0], (raw.double() @ rotation).float(), rtol=0, atol=0)
-
-    token = torch.tensor([[14]])
-    model(input_ids=token, past_key_values=first.past_key_values, use_cache=True, logits_to_keep=1)
-    raw_decode = torch.nn.functional.embedding(token, original_table).float()
-    torch.testing.assert_close(pair.received[-1], (raw_decode.double() @ rotation).float(), rtol=0, atol=0)
-    assert len(pair.received) == 2
-    assert model.get_input_embeddings().weight.dtype == torch.bfloat16
-    torch.testing.assert_close(model.get_input_embeddings().weight, original_table, rtol=0, atol=0)
-
-
 def _left_padded(inputs: dict, count: int) -> dict:
     padded = dict(inputs)
     for key, fill in (("input_ids", 0), ("attention_mask", 0), ("mm_token_type_ids", 0)):
@@ -239,12 +182,7 @@ def test_static_vl_config_must_describe_the_layout() -> None:
 
 def test_vl_config_roundtrip_keeps_release_and_backend_fields(tmp_path) -> None:
     config = MobilintQwen3_5Config(
-        **tiny_vl_config_kwargs(),
-        **STATIC_FIELDS,
-        text_mxq_path="pair.mxq",
-        vision_mxq_path="vision.mxq",
-        text_spin_r1_path="r1.npy",
-        text_spin_r1_input_basis="unrotated_float32",
+        **tiny_vl_config_kwargs(), **STATIC_FIELDS, text_mxq_path="pair.mxq", vision_mxq_path="vision.mxq"
     )
     config.save_pretrained(tmp_path)
     saved = json.loads((tmp_path / "config.json").read_text())
@@ -257,9 +195,6 @@ def test_vl_config_roundtrip_keeps_release_and_backend_fields(tmp_path) -> None:
     assert (loaded.text_mxq_path, loaded.vision_mxq_path, loaded.text_dev_no) == ("pair.mxq", "vision.mxq", 1)
     assert loaded.static_image_grid_thw() == GRID
     assert loaded.is_dynamic is False
-    assert loaded.text_spin_r1_path == "r1.npy"
-    assert loaded.text_spin_r1_input_basis == "unrotated_float32"
-    assert saved["text_config"]["spin_r1_path"] == "r1.npy"
 
 
 # ----------------------------------------------------------------------

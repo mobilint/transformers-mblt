@@ -147,8 +147,6 @@ Ownership boundary:
   `transformers-mblt`, not `mblt-model-zoo[transformers]`.
 - Keep `README.md`, `transformers_mblt/README.md`, CLI `--help` text, and this guide synchronized
   when a public API, CLI option, dependency, or ownership boundary changes.
-- Qwen3.5 SpinR1 sidecars change the decoder input basis; read the [release contract](transformers_mblt/README.md#qwen35)
-  before changing its host embeddings, vision insertion, or rotation loading.
 
 ## Git Safety
 

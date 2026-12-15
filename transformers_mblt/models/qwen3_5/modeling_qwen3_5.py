@@ -32,7 +32,6 @@ the language model already receives.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Optional, Union, cast
 
 import numpy as np
@@ -51,7 +50,6 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import (
     Qwen3_5PreTrainedModel,
 )
 from transformers.utils.generic import can_return_tuple, logging
-from transformers.utils.hub import cached_file
 
 from ...utils.base_utils import PretrainedOnlyMixin
 from ...utils.cache_residency import bind_cacheless
@@ -197,13 +195,6 @@ def refuse_recurrent_state_rewind(past_key_values: Optional[MobilintCache], batc
             )
 
 
-class _UnrotatedFloat32Embedding(nn.Embedding):
-    """Preserve the raw FP32 host basis before upstream scatters FP32 vision features into it."""
-
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        return super().forward(input).float()
-
-
 class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
     """Host side of the Qwen3.5 prefill/decode pair MXQ, shared by the text-only and vision-language releases.
 
@@ -250,56 +241,6 @@ class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
 
     def get_input_embeddings(self) -> nn.Module:
         return self.embed_tokens
-
-    def _rotate_decoder_inputs(self, inputs_embeds: torch.Tensor) -> torch.Tensor:
-        """Apply the explicitly selected SpinR1 once, after text and vision share the raw FP32 basis."""
-        path = getattr(self.config, "spin_r1_path", None)
-        basis = getattr(self.config, "spin_r1_input_basis", None)
-        selection = (path, basis)
-        if getattr(self, "_spin_r1_selection", selection) != selection:
-            raise ValueError("Reload the Qwen3.5 model before changing its SpinR1 input selection.")
-        if path is None:
-            self._spin_r1_selection = selection
-            return inputs_embeds
-        if not isinstance(path, str) or not path or basis != "unrotated_float32":
-            raise ValueError("SpinR1 needs an explicit spin_r1_path and spin_r1_input_basis='unrotated_float32'.")
-        if inputs_embeds.dtype != torch.float32:
-            raise ValueError(
-                "SpinR1 inputs must be float32 before vision insertion; do not upcast rounded vision features."
-            )
-        matrix = getattr(self, "_spin_r1_matrix", None)
-        if matrix is None:
-            matrix_path = Path(path)
-            if not matrix_path.is_absolute():
-                if ".." in matrix_path.parts or "://" in path:
-                    raise ValueError("spin_r1_path must name an exact local file or a file in the Model snapshot.")
-                matrix_path = Path(
-                    cached_file(
-                        self.config.name_or_path,
-                        path,
-                        revision=getattr(self.npu_backend, "revision", None),
-                        _commit_hash=getattr(self.npu_backend, "_commit_hash", None),
-                    )
-                )
-            hidden_size = int(self.config.hidden_size)
-            if matrix_path.suffix != ".npy" or matrix_path.stat().st_size > hidden_size * hidden_size * 8 + 4096:
-                raise ValueError("SpinR1 requires a data-only .npy float64 matrix, not a TorchScript/pickle archive.")
-            with matrix_path.open("rb") as matrix_file:
-                if matrix_file.read(6) != b"\x93NUMPY":
-                    raise ValueError("SpinR1 requires a data-only NumPy matrix; pickle/JIT fallback is not supported.")
-            loaded = np.load(matrix_path, allow_pickle=False, mmap_mode="r", max_header_size=4096)
-            if loaded.shape != (hidden_size, hidden_size) or loaded.dtype != np.float64:
-                raise ValueError(
-                    f"SpinR1 must be a float64 ({hidden_size}, {hidden_size}) matrix; "
-                    f"got {loaded.shape}/{loaded.dtype}."
-                )
-            matrix_array = np.array(loaded, copy=True, order="C")
-            if not bool(np.isfinite(matrix_array).all()):
-                raise ValueError("SpinR1 must contain only finite values.")
-            matrix = torch.from_numpy(matrix_array)
-            self._spin_r1_matrix = matrix
-        self._spin_r1_selection = selection
-        return (inputs_embeds.to(device="cpu", dtype=torch.float64) @ matrix).to(torch.float32)
 
     @classmethod
     def get_mobilint_cache_cls(cls) -> type[MobilintCache]:
@@ -375,7 +316,6 @@ class MobilintQwen3_5PairDecoderMixin(MobilintModelMixin):
             # itself; the single-row path runs only the real tokens of this call (the mask's last columns).
             kept_columns, inputs_embeds = self._drop_padding(inputs_embeds, attention_mask, logits_to_keep)
             cache_position = None
-        inputs_embeds = self._rotate_decoder_inputs(inputs_embeds)
         if cache_position is None:
             past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
             cache_position = torch.arange(
@@ -428,8 +368,7 @@ class MobilintQwen3_5ForCausalLM(MobilintQwen3_5PairDecoderMixin, MobilintGenera
 
     def __init__(self, config: MobilintQwen3_5TextConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
-        embedding_cls = _UnrotatedFloat32Embedding if config.spin_r1_path is not None else nn.Embedding
-        self.embed_tokens = embedding_cls(config.vocab_size, config.hidden_size, config.pad_token_id)
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
 
     def forward(
         self,
@@ -488,8 +427,7 @@ class MobilintQwen3_5TextModel(
 
     def __init__(self, config: MobilintQwen3_5TextConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
-        embedding_cls = _UnrotatedFloat32Embedding if config.spin_r1_path is not None else nn.Embedding
-        self.embed_tokens = embedding_cls(config.vocab_size, config.hidden_size, config.pad_token_id)
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
 
     def forward(
         self,

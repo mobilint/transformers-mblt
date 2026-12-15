@@ -19,11 +19,6 @@
   tokens per round. `scripts/build_dflash_hf_package.py` assembles the Hub folder from a compiled package and the
   upstream target and draft snapshots.
 
-### Fixed
-
-- Qwen3.5 SpinR1 releases can select a data-only rotation matrix and raw FP32 input basis. Text and vision stay in
-  that basis until the decoder applies FP64 `X @ R` → FP32 for both prefill and decode; checkpoint weights are unchanged.
-
 ## 0.8.0
 
 ### Added

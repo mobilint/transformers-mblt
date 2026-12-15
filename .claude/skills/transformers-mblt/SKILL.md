@@ -138,8 +138,6 @@ description: >-
   `check_static_prompt_layout` rejects every other layout, including text-only prompts. The hardware-free tests run
   the classes against `tests/transformers/_qwen3_5_reference.py`, which computes the MXQs with a tiny upstream
   Qwen3.5 and fails on a sequence started without a reset; keep greedy output equal to upstream.
-  For SpinR1 input selection/loading, follow the [release contract](../../../transformers_mblt/README.md#qwen35):
-  preserve FP32 before vision insertion, because widening BF16 afterwards cannot recover the lost input precision.
 - Mixture-of-Experts contract (Qwen3-MoE): `MobilintMixtureOfExpertsConfigMixin` /
   `MobilintMixtureOfExpertsModelMixin` / `MobilintMixtureOfExpertsGenerationMixin` /
   `MobilintMixtureOfExpertsCache` pair like the EAGLE-3 mixins, and

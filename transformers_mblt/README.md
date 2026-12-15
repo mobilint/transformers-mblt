@@ -654,14 +654,6 @@ A static vision-language release is compiled for one image size and one prompt l
 one image; the processor resizes it to `static_image_size`. Video, several images, a system prompt, text before the
 image and text-only prompts are rejected; use the text-only release for text. Dynamic releases are not supported yet.
 
-For a SpinR1 MXQ, set `spin_r1_path` to its finite float64 `(hidden_size, hidden_size)` NumPy `.npy` matrix and
-`spin_r1_input_basis="unrotated_float32"` in the text config. For VLM loading, use
-`model_kwargs={"text_spin_r1_path": "r1.npy", "text_spin_r1_input_basis": "unrotated_float32"}`.
-The path is absolute or relative to the same Model snapshot/revision. The loader is data-only (`allow_pickle=False`);
-compiler libtorch `.pth` archives must first be converted without changing their matrix values. Text lookup outputs
-stay FP32 before vision insertion; the complete input is then transformed once as FP64 `X @ R` → FP32 on every
-prefill and decode. Supply unrotated embeddings, not a pre-rotated `embedding_weight`. With no R1 path, behavior is unchanged.
-
 ### DFlash speculative decoding (Qwen3.5)
 
 `MobilintQwen3_5DFlashForCausalLM` (`model_type` `mobilint-qwen3_5-dflash`, `AutoModelForCausalLM`) pairs a Qwen3.5
