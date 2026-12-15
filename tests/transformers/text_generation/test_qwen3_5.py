@@ -142,6 +142,53 @@ def test_interleaved_caches_keep_their_own_recurrent_state(tmp_path) -> None:
     torch.testing.assert_close(run(a, torch.tensor([[70]])), expected)
 
 
+@pytest.mark.usefixtures("no_npu")
+@pytest.mark.parametrize(
+    ("problem", "message"),
+    [
+        ("basis", "unrotated_float32"),
+        ("dtype", "float64"),
+        ("shape", "float64"),
+        ("nonfinite", "finite"),
+        ("pickle", "data-only"),
+        ("late_precision", "before vision insertion"),
+    ],
+)
+def test_spin_r1_rejects_invalid_sidecars_before_inference(tmp_path, monkeypatch, problem, message) -> None:
+    import numpy as np
+
+    model, pair = _load_text(tmp_path, _text_reference())
+    hidden_size = model.config.hidden_size
+    matrix = np.eye(hidden_size, dtype=np.float64)
+    basis = "already_rotated" if problem == "basis" else "unrotated_float32"
+    if problem == "dtype":
+        matrix = matrix.astype(np.float32)
+    elif problem == "shape":
+        matrix = matrix[:, :-1]
+    elif problem == "nonfinite":
+        matrix[0, 0] = np.nan
+    path = tmp_path / ("r1.pth" if problem == "pickle" else "r1.npy")
+    if problem == "pickle":
+        path.write_bytes(b"not-a-data-only-matrix")
+    else:
+        np.save(path, matrix, allow_pickle=False)
+    model.config.spin_r1_path = str(path)
+    model.config.spin_r1_input_basis = basis
+
+    def forbidden_loader(*args, **kwargs):
+        raise AssertionError("SpinR1 must not fall back to a pickle/TorchScript loader")
+
+    monkeypatch.setattr(torch, "load", forbidden_loader)
+    monkeypatch.setattr(torch.jit, "load", forbidden_loader)
+    with pytest.raises(ValueError, match=message):
+        if problem == "late_precision":
+            model(inputs_embeds=torch.ones(1, 3, hidden_size, dtype=torch.bfloat16), logits_to_keep=1)
+        else:
+            model(input_ids=torch.tensor([[1, 2, 3]]), logits_to_keep=1)
+    assert pair.calls == []
+    assert pair.resets == []
+
+
 def test_pair_mxq_signature_checks() -> None:
     mixin = modeling_qwen3_5.MobilintQwen3_5PairDecoderMixin
     model = mixin.__new__(mixin)

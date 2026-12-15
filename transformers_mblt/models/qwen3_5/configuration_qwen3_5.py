@@ -31,8 +31,12 @@ class MobilintQwen3_5TextConfig(MobilintConfigMixin, Qwen3_5TextConfig):
     model_type = "mobilint-qwen3_5_text"
 
     @wraps(Qwen3_5TextConfig.__init__)
-    def __init__(self, *args, **kwargs):
+    def __init__(
+        self, *args, spin_r1_path: Optional[str] = None, spin_r1_input_basis: Optional[str] = None, **kwargs
+    ):
         super().__init__(*args, **kwargs)
+        self.spin_r1_path = spin_r1_path
+        self.spin_r1_input_basis = spin_r1_input_basis
         # The embedding table runs on the host and the LM head inside the MXQ, so the two are never tied here.
         self.tie_word_embeddings = False
 
@@ -76,6 +80,8 @@ class MobilintQwen3_5Config(MobilintVisionTextConfigMixin, Qwen3_5Config):
         static_image_size: Optional[Sequence[int]] = None,
         static_image_token_offset: Optional[int] = None,
         static_image_token_length: Optional[int] = None,
+        text_spin_r1_path: Optional[str] = None,
+        text_spin_r1_input_basis: Optional[str] = None,
         **kwargs,
     ):
         # Pop ``text_*`` / ``vision_*`` NPU keys first: the upstream init can touch the prefixed properties before
@@ -90,6 +96,26 @@ class MobilintQwen3_5Config(MobilintVisionTextConfigMixin, Qwen3_5Config):
         self.static_image_size = None if static_image_size is None else [int(v) for v in static_image_size]
         self.static_image_token_offset = None if static_image_token_offset is None else int(static_image_token_offset)
         self.static_image_token_length = None if static_image_token_length is None else int(static_image_token_length)
+        if text_spin_r1_path is not None:
+            self.text_spin_r1_path = text_spin_r1_path
+        if text_spin_r1_input_basis is not None:
+            self.text_spin_r1_input_basis = text_spin_r1_input_basis
+
+    @property
+    def text_spin_r1_path(self) -> Optional[str]:
+        return self.text_config.spin_r1_path
+
+    @text_spin_r1_path.setter
+    def text_spin_r1_path(self, value: Optional[str]) -> None:
+        self.text_config.spin_r1_path = value
+
+    @property
+    def text_spin_r1_input_basis(self) -> Optional[str]:
+        return self.text_config.spin_r1_input_basis
+
+    @text_spin_r1_input_basis.setter
+    def text_spin_r1_input_basis(self, value: Optional[str]) -> None:
+        self.text_config.spin_r1_input_basis = value
 
     def static_image_grid_thw(self) -> list[int]:
         """``[t, h, w]`` patch grid the processor produces for one ``static_image_size`` image."""

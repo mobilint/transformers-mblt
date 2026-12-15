@@ -79,6 +79,7 @@ NPU placement is controlled with keyword arguments. The main ones are `mxq_path`
 and `npu_prefill_chunk_size`. Multi-backend models accept the same arguments with `vision_`,
 `text_`, `encoder_`, `decoder_`, `base_`, or `draft_` prefixes. The
 [API reference](transformers_mblt/README.md#keyword-parameters) describes each argument.
+Qwen3.5's optional [SpinR1 input fields](transformers_mblt/README.md#qwen35) select its decoder input basis.
 
 Use `list_tasks()` and `list_models()` to discover the supported tasks and published models:
 
