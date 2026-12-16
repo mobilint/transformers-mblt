@@ -23,6 +23,7 @@ class MobilintBlipTextPreTrainedModel(BlipTextPreTrainedModel):
     _can_record_outputs = {}
 
 class MobilintBlipTextModel(MobilintModelMixin, MobilintBlipTextPreTrainedModel):
+    _single_slot = True  # decoder_forward runs one infer on one MXQ
     def __init__(self, config: MobilintBlipTextConfig, **kwargs):
         super().__init__(config, **kwargs)
         self.config = config

@@ -96,6 +96,7 @@ class MobilintWhisperEncoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
 
 class MobilintWhisperDecoder(MobilintModelMixin, MobilintWhisperPreTrainedModel):
     npu_backend_prefix = "decoder_"
+    _single_slot = True  # MobilintBeamCache and the cacheless chunked prefill run on one MXQ
     main_input_name = "input_ids"
     
     def __init__(self, config: MobilintWhisperConfig, **kwargs):

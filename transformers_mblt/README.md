@@ -876,10 +876,13 @@ These are custom keyword parameters for Mobilint NPU execution (the compiled mod
   the `config.json` value. A value passed to `from_pretrained` (or as `text_max_batch_size`, `base_max_batch_size`,
   and so on) must be at most `K`, which loads one copy of the MXQ, or a multiple of `K`, which loads
   `max_batch_size / K` copies (spread over a `dev_no` list). A non-batch MXQ (`K == 1`) loads one copy per sequence,
-  and each copy runs its sequence alone. Only a keyword argument counts as passed: a value set on a config
-  object (`config.max_batch_size = 32`) or saved into `config.json` by `save_pretrained` is replaced by `K` like any
-  `config.json` value. MXQs without KV cache layers, such as vision encoders, take the value as given and load that
-  many copies. Loading more than one copy reads the MXQ once more, because the first load (one copy) finds `K`.
+  and each copy runs its sequence alone. Decoders that run on one MXQ (the Whisper and Qwen3-ASR decoders with their
+  beam-search cache, and the BLIP text decoder) accept at most `K`.
+
+  Only a keyword argument counts as passed: a value set on a config object (`config.max_batch_size = 32`) or saved
+  into `config.json` by `save_pretrained` is replaced by `K` like any `config.json` value. MXQs without KV cache
+  layers, such as vision encoders, take the value as given and load that many copies. Loading more than one copy
+  reads the MXQ once more, because the first load (one copy) finds `K`.
 
 - `core_mode` (`str`)
 

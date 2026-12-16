@@ -153,6 +153,7 @@ class MobilintQwen3ASRTextModel(
 ):
     config: MobilintQwen3ASRTextConfig
     input_modalities = ("text",)
+    _single_slot = True  # MobilintBeamCache runs on one MXQ
 
     def __init__(self, config: MobilintQwen3ASRTextConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)

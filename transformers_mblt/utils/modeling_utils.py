@@ -57,7 +57,7 @@ def _cache_num_batches(mxq_model: Any) -> set[int]:
     return counts
 
 
-def create_npu_backend(backend: MobilintNPUBackend) -> None:
+def create_npu_backend(backend: MobilintNPUBackend, *, single_slot: bool = False) -> None:
     """Create ``backend``'s slots with ``max_batch_size`` resolved against the MXQ's compiled batch size ``K``.
 
     Applies to MXQs with KV cache layers (LLM decoders), where ``K`` is the cache ``num_batches``:
@@ -71,8 +71,12 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
     is loaded first to read ``K``, and the slots are loaded again (slot 0 included) only when the resolved value needs
     more than one. Later ``dispose`` / ``create`` cycles reuse the resolved value.
 
+    ``single_slot`` marks a model that runs on one MXQ only (beam-search caches, cross-attention decoders); a value
+    that needs more than one copy is refused before the copies load.
+
     Raises:
-        ValueError: If an explicit ``max_batch_size`` does not fit the MXQ's batch size.
+        ValueError: If an explicit ``max_batch_size`` does not fit the MXQ's batch size, or needs several copies of a
+            ``single_slot`` model's MXQ.
     """
     explicit = bool(getattr(backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False))
     requested = max(1, int(backend.max_batch_size))
@@ -128,6 +132,11 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
                     f"max_batch_size={requested} does not fit {backend.mxq_path!r}, "
                     f"whose compiled batch size is {k}; use at most {k} or a multiple of {k}."
                 )
+        if single_slot and resolved > k:
+            raise ValueError(
+                f"max_batch_size={resolved} needs {math.ceil(resolved / k)} copies of {backend.mxq_path!r}, but this "
+                f"model runs on one; use at most {k}."
+            )
         backend.max_batch_size = resolved
         if math.ceil(resolved / k) > len(mxq_models):
             backend.dispose()
@@ -166,6 +175,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     # the packed inputs match the compiled contract.
     _batched_input_expand_dims: bool = True
 
+    # Set by models that run on one MXQ only (beam-search caches, cross-attention decoders), so the load refuses a
+    # ``max_batch_size`` that needs several copies of it; see ``create_npu_backend``.
+    _single_slot: bool = False
+
     def __init__(self, config: Union[MobilintConfigMixin, MobilintEncoderDecoderConfigMixin], *args, **kwargs):
         no_launch = kwargs.pop("no_launch", False)
 
@@ -198,7 +211,7 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         # deferred finalize eliminates the setter-order dependency that the
         # older eager-renormalize path exposed.
         if isinstance(self.npu_backend, MobilintNPUBackend):
-            create_npu_backend(self.npu_backend)
+            create_npu_backend(self.npu_backend, single_slot=self._single_slot)
         else:
             self.npu_backend.create()
         if not no_launch:

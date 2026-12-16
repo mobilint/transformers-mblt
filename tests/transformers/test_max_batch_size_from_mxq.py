@@ -182,7 +182,7 @@ def test_model_init_routes_only_npu_backends_through_create_npu_backend(monkeypa
     from transformers_mblt.utils import modeling_utils
 
     routed: list[object] = []
-    monkeypatch.setattr(modeling_utils, "create_npu_backend", routed.append)
+    monkeypatch.setattr(modeling_utils, "create_npu_backend", lambda backend, **_: routed.append(backend))
     monkeypatch.setattr(MobilintNPUBackend, "launch", lambda self: None)
     config = MobilintQwen3Config(
         vocab_size=16,
@@ -306,3 +306,24 @@ def test_non_batch_mxq_loads_one_copy_per_sequence() -> None:
     create_npu_backend(backend)
     assert backend.max_batch_size == 4
     assert backend.loaded_slot_counts == [1, 4]
+
+
+@pytest.mark.parametrize(("requested", "k"), [(2, 1), (32, 16)])
+def test_single_slot_model_refuses_several_copies(requested: int, k: int) -> None:
+    backend = _FakeBackend(requested, k=k, explicit=True)
+    with pytest.raises(ValueError, match="this model runs on one"):
+        create_npu_backend(backend, single_slot=True)
+    assert backend.mxq_models == [] and backend.loaded_slot_counts == [1]
+
+    fits = _FakeBackend(k, k=k, explicit=True)
+    create_npu_backend(fits, single_slot=True)
+    assert fits.max_batch_size == k and fits.loaded_slot_counts == [1]
+
+
+def test_single_slot_models_are_marked() -> None:
+    from transformers_mblt.models.blip.modeling_blip_text import MobilintBlipTextModel
+    from transformers_mblt.models.qwen3_asr.modeling_qwen3_asr import MobilintQwen3ASRTextModel
+    from transformers_mblt.models.whisper.modeling_whisper import MobilintWhisperDecoder
+
+    assert MobilintWhisperDecoder._single_slot and MobilintQwen3ASRTextModel._single_slot
+    assert MobilintBlipTextModel._single_slot
