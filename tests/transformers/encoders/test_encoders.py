@@ -249,7 +249,7 @@ def test_build_writes_the_hub_folder(tmp_path: Path, kind: str) -> None:
     upstream, mxq = _fake_upstream(tmp_path, kind)
     repo = "mobilint/e5" if kind == "embedder" else "mobilint/rr"
     out = build.build(kind, mxq, upstream, tmp_path / "hub", repo, "org/base", REV)
-    config = json.loads((out / "config.json").read_text())
+    config = json.loads((out / "config.json").read_text(encoding="utf-8"))
     spec = build.KINDS[kind]
     assert config["model_type"] == spec["model_type"] and config["architectures"] == [spec["architecture"]]
     assert config["core_mode"] == "global8" and config["mxq_path"] == f"{repo.split('/')[1]}.mxq"
@@ -257,7 +257,7 @@ def test_build_writes_the_hub_folder(tmp_path: Path, kind: str) -> None:
     assert set(config["auto_map"]) == {"AutoConfig", *spec["auto"]}
     weights = load_file(str(out / "model.safetensors"))
     assert all(k.startswith(spec["prefix"]) for k in weights) and len(weights) == 2
-    card = (out / "README.md").read_text()
+    card = (out / "README.md").read_text(encoding="utf-8")
     assert "base_model_relation: quantized" in card and f"pipeline_tag: {spec['pipeline_tag']}" in card
     assert "`global8` by default; `global4`, `single` also run" in card
     assert "several launched slots (`max_batch_size=`)" in card
@@ -266,10 +266,10 @@ def test_build_writes_the_hub_folder(tmp_path: Path, kind: str) -> None:
     assert (out / spec["proxy"].name).read_bytes() == spec["proxy"].read_bytes()
     assert "qronos" not in card.lower()
     # Kept: Transformers 5 warns of a broken tokenizer regex for local folders without it.
-    assert config.get("transformers_version") == json.loads((upstream / "config.json").read_text()).get(
+    assert config.get("transformers_version") == json.loads((upstream / "config.json").read_text(encoding="utf-8")).get(
         "transformers_version"
     )
-    tokenizer_config = json.loads((out / "tokenizer_config.json").read_text())
+    tokenizer_config = json.loads((out / "tokenizer_config.json").read_text(encoding="utf-8"))
     # Truncation without max_length must stop at what the MXQ takes.
     assert tokenizer_config["model_max_length"] == (4096 if kind == "reranker" else 512)
     assert ("`model_max_length`" in card) == (kind == "reranker")
@@ -287,8 +287,8 @@ def test_build_takes_the_length_the_compiler_applied(tmp_path: Path, apply: bool
     record = {"inferenceScheme": "all", "llm": {"apply": apply, "attributes": {"maxSequenceLength": 8192}}}
     mxq.with_name(mxq.name + ".config.json").write_text(json.dumps(record), encoding="utf-8")
     out = build.build("reranker", mxq, upstream, tmp_path / "hub", "mobilint/rr", "org/base", REV)
-    assert f"Sequences of up to {length:,} tokens" in (out / "README.md").read_text()
-    assert json.loads((out / "tokenizer_config.json").read_text())["model_max_length"] == length
+    assert f"Sequences of up to {length:,} tokens" in (out / "README.md").read_text(encoding="utf-8")
+    assert json.loads((out / "tokenizer_config.json").read_text(encoding="utf-8"))["model_max_length"] == length
 
 
 def test_build_for_regulus_runs_single_only(tmp_path: Path) -> None:
@@ -310,10 +310,10 @@ def test_build_for_regulus_runs_single_only(tmp_path: Path) -> None:
         REV,
         target_device="regulus-rb-usb",
     )
-    config = json.loads((out / "config.json").read_text())
+    config = json.loads((out / "config.json").read_text(encoding="utf-8"))
     assert config["target_device"] == "regulus-rb-usb" and config["core_mode"] == "single"
     assert config["target_cores"] == ["0:0"]
-    card = (out / "README.md").read_text()
+    card = (out / "README.md").read_text(encoding="utf-8")
     assert "`regulus-rb-usb` NPU" in card and "REGULUS USB board" in card and "`single` only." in card
     assert "aries" not in card.lower() and "max_batch_size" not in card
 
@@ -343,7 +343,7 @@ def test_build_states_the_base_model_licence(tmp_path: Path) -> None:
     build = _load_build()
     upstream, mxq = _fake_upstream(tmp_path, "embedder")
     out = build.build("embedder", mxq, upstream, tmp_path / "a", "mobilint/e5", "org/base", REV)
-    card = (out / "README.md").read_text()
+    card = (out / "README.md").read_text(encoding="utf-8")
     assert "license: apache-2.0" in card and "under the Apache License 2.0" in card and "license_link" not in card
     assert 'language:\n- "ko"\n' in card and "text is in [LICENSE](LICENSE)" in card
     bundled = REPO_ROOT / "scripts" / "licenses" / "apache-2.0.txt"
@@ -356,7 +356,8 @@ def test_build_states_the_base_model_licence(tmp_path: Path) -> None:
     out = build.build(
         "embedder", mxq, upstream, tmp_path / "b2", "mobilint/e5", "org/base", REV, license_id="mit", license_file=mit
     )
-    assert "license: mit" in (out / "README.md").read_text() and (out / "LICENSE").read_bytes() == mit.read_bytes()
+    assert "license: mit" in (out / "README.md").read_text(encoding="utf-8")
+    assert (out / "LICENSE").read_bytes() == mit.read_bytes()
     (upstream / "README.md").unlink()
     with pytest.raises(SystemExit, match="--license"):
         build.build("embedder", mxq, upstream, tmp_path / "c", "mobilint/e5", "org/base", REV)
@@ -370,7 +371,7 @@ def test_build_adds_licence_notes_and_lists_only_shipped_tokenizer_files(tmp_pat
     out = build.build(
         "embedder", mxq, upstream, tmp_path / "hub", "mobilint/e5", "org/base", REV, card_facts=facts, languages=["en"]
     )
-    card = (out / "README.md").read_text()
+    card = (out / "README.md").read_text(encoding="utf-8")
     assert card.rstrip().endswith("Upstream X is MIT.") and 'language:\n- "en"\n' in card
     assert "sentencepiece.bpe.model" not in card and "`tokenizer.json`" in card
 
@@ -380,7 +381,7 @@ def test_an_overriding_licence_does_not_ship_the_snapshot_text(tmp_path: Path) -
     upstream, mxq = _fake_upstream(tmp_path, "embedder")
     (upstream / "LICENSE").write_text("Apache text of the snapshot\n", encoding="utf-8")
     out = build.build("embedder", mxq, upstream, tmp_path / "a", "mobilint/e5", "org/base", REV)
-    assert (out / "LICENSE").read_text() == "Apache text of the snapshot\n"
+    assert (out / "LICENSE").read_text(encoding="utf-8") == "Apache text of the snapshot\n"
     with pytest.raises(SystemExit, match="--license-file"):
         build.build("embedder", mxq, upstream, tmp_path / "b", "mobilint/e5", "org/base", REV, license_id="mit")
     with pytest.raises(SystemExit, match="is not a file"):
@@ -393,11 +394,11 @@ def test_build_keeps_the_base_model_notice(tmp_path: Path) -> None:
     build = _load_build()
     upstream, mxq = _fake_upstream(tmp_path, "embedder")
     out = build.build("embedder", mxq, upstream, tmp_path / "a", "mobilint/e5", "org/base", REV)
-    assert not (out / "NOTICE").exists() and "NOTICE" not in (out / "README.md").read_text()
+    assert not (out / "NOTICE").exists() and "NOTICE" not in (out / "README.md").read_text(encoding="utf-8")
     (upstream / "NOTICE").write_text("Base model\nCopyright Someone\n", encoding="utf-8")
     out = build.build("embedder", mxq, upstream, tmp_path / "b", "mobilint/e5", "org/base", REV)
-    assert (out / "NOTICE").read_text() == "Base model\nCopyright Someone\n"
-    assert "kept in [NOTICE](NOTICE)" in (out / "README.md").read_text()
+    assert (out / "NOTICE").read_text(encoding="utf-8") == "Base model\nCopyright Someone\n"
+    assert "kept in [NOTICE](NOTICE)" in (out / "README.md").read_text(encoding="utf-8")
 
 
 def test_language_codes_are_quoted_and_trimmed(tmp_path: Path) -> None:
@@ -426,7 +427,7 @@ def test_language_codes_are_quoted_and_trimmed(tmp_path: Path) -> None:
         ]
     )
     assert rc == 0
-    front = (tmp_path / "hub" / "README.md").read_text().split("---")[1]
+    front = (tmp_path / "hub" / "README.md").read_text(encoding="utf-8").split("---")[1]
     assert yaml.safe_load(front)["language"] == ["no", "en"]
 
 
@@ -444,7 +445,7 @@ def test_build_without_llm_settings_takes_the_compiler_default(tmp_path: Path) -
     upstream, mxq = _fake_upstream(tmp_path, "reranker")
     mxq.with_name(mxq.name + ".config.json").write_text(json.dumps({"inferenceScheme": "all"}), encoding="utf-8")
     out = build.build("reranker", mxq, upstream, tmp_path / "hub", "mobilint/rr", "org/base", REV)
-    assert "Sequences of up to 4,096 tokens" in (out / "README.md").read_text()
+    assert "Sequences of up to 4,096 tokens" in (out / "README.md").read_text(encoding="utf-8")
 
 
 def test_build_without_llm_apply_ignores_the_recorded_length(tmp_path: Path) -> None:
@@ -453,7 +454,7 @@ def test_build_without_llm_apply_ignores_the_recorded_length(tmp_path: Path) -> 
     record = {"inferenceScheme": "all", "llm": {"apply": False, "attributes": {"maxSequenceLength": 2048}}}
     mxq.with_name(mxq.name + ".config.json").write_text(json.dumps(record), encoding="utf-8")
     out = build.build("reranker", mxq, upstream, tmp_path / "hub", "mobilint/rr", "org/base", REV)
-    assert "Sequences of up to 4,096 tokens" in (out / "README.md").read_text()
+    assert "Sequences of up to 4,096 tokens" in (out / "README.md").read_text(encoding="utf-8")
 
 
 def test_an_empty_batch_with_several_slots() -> None:
