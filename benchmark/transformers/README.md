@@ -53,7 +53,11 @@ inference and model downloads.
 - Benchmark scripts split Mobilint targets by config batch capability.
   - `--non-batch` is the default and benchmarks only targets whose config `max_batch_size` is `1`.
   - `--batch` benchmarks only targets whose config `max_batch_size` is greater than `1`.
-  - Batch runs use the resolved `max_batch_size` exactly as the actual input batch size.
+  - Batch runs use the loaded model's `max_batch_size` (an LLM MXQ takes its compiled batch size) as the actual
+    input batch size. The text-generation script's `--batch-size` overrides it.
+  - Both filters read `config.json`. A `--batch` target whose MXQ loads with `max_batch_size` `1` (no batch axis)
+    is skipped; a release whose `config.json` says `1` for a batched MXQ is only measured at batch `1` under
+    `--non-batch` until its config is fixed.
   - Batch text-generation sweep runs scale default `--prefill-range` and `--cache-lengths` down by
     `1/4`; explicit user-provided values are preserved. `--decode-window` is not scaled.
   - Batch TPS is total throughput across the batch: prefill tokens and decoded tokens are summed
@@ -431,7 +435,7 @@ python benchmark/transformers/benchmark_text_generation_models.py sweep \
 ```
 
 To benchmark only batch-capable text-generation targets, pass `--batch`. The script uses each
-target's config `max_batch_size` as the real input batch size and reports total token throughput.
+target's loaded `max_batch_size` as the real input batch size and reports total token throughput.
 For `sweep`, the default `--prefill-range` becomes `128:512:128` and default `--cache-lengths`
 becomes `32,128,256,512`; `--decode-window` remains `32`. If you pass `--prefill-range` or
 `--cache-lengths` explicitly, the script uses your values as-is.
@@ -635,7 +639,7 @@ python benchmark/transformers/benchmark_image_text_to_text_models.py sweep \
   --skip-existing
 ```
 
-For batch-capable image-text-to-text targets, `--batch` uses config `max_batch_size` for the number
+For batch-capable image-text-to-text targets, `--batch` uses the loaded text `max_batch_size` for the number
 of synthetic images and text prompts. Vision FPS is reported as total images per second, and LLM
 prefill/decode TPS is total token throughput across the batch.
 
@@ -852,11 +856,13 @@ python benchmark/transformers/update_npu_prefill_chunk_size_configs.py \
 
 - `--prefill`, `--decode`: Single-case token counts for CLI `measure`.
 - `--batch`, `--non-batch`: Benchmark-script target filters based on config `max_batch_size`.
-  `--non-batch` is the default. `--batch` uses config `max_batch_size` exactly as the input
-  batch size and reports total batch throughput. `max_batch_size` is the aggregate capacity
-  `N * K`, where `K` is the compiled MXQ batch axis and the runtime launches `N = ceil(
-  max_batch_size / K)` `qbruntime.Model` slots; a non-batch MXQ (`K == 1`) therefore uses sw-batch
-  across `N` slots distributed round-robin across `--dev-no`. Beam search paths stay `N = 1`.
+  `--non-batch` is the default. `--batch` uses the loaded model's `max_batch_size` (or the
+  text-generation script's `--batch-size`) as the input batch size and reports total batch
+  throughput. `max_batch_size` is the aggregate capacity `N * K`, where `K` is the compiled MXQ
+  batch axis and the runtime launches `N = ceil(max_batch_size / K)` `qbruntime.Model` slots
+  distributed round-robin across `--dev-no`. For an LLM MXQ the loaded model takes `K` when no
+  batch size is passed, and a passed batch size must be at most `K` or a multiple of `K` (`1` for a
+  non-batch MXQ, `K == 1`). Beam search paths stay `N = 1`.
 - `--prefill-range`: Text-generation prefill sweep range in `start:end:step` format. This is also
   used by `transformers-mblt tps sweep --task image-text-to-text` for the VLM LLM-stage sweep.
 - `--cache-lengths`: Cache lengths for decode sweep. This is also used by the TPS CLI VLM path.

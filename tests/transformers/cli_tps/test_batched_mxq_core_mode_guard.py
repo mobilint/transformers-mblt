@@ -17,11 +17,11 @@ Two paths keep the guard honest:
   the pre-launch guard defers, and
   :func:`_verify_batched_mxq_core_mode_post_launch` reads the true
   ``k_per_model`` off the launched NPU backend and applies the same
-  rejection logic. Under the sw-batch contract ``config.max_batch_size``
-  is the aggregate ``N * K`` capacity and cannot classify ``K`` on its own,
-  so a pre-launch config-only fallback used to misclassify both a ``K == 1``
-  release with ``N > 1`` sw-batch (falsely rejected) and a ``K > 1`` release
-  with a batch-1 config (silently allowed through).
+  rejection logic. ``config.max_batch_size`` is the aggregate ``N * K``
+  capacity and cannot classify ``K`` on its own, so a pre-launch config-only
+  fallback used to misclassify both a ``K == 1`` release with a config value
+  above 1 (falsely rejected) and a ``K > 1`` release with a batch-1 config
+  (silently allowed through).
 
 Config resolution is stubbed via ``AutoConfig.from_pretrained`` so no real
 MXQ or hardware is required.
@@ -528,12 +528,13 @@ def test_post_launch_rejects_k_gt_1_on_non_single_core_mode(monkeypatch):
 
 
 def test_post_launch_accepts_k_eq_1_under_non_single_core_mode_regression(monkeypatch):
-    """K=1 (non-batch sw-batch release) under --core-mode global4 must NOT raise post-launch.
+    """K=1 (non-batch release) under --core-mode global4 must NOT raise post-launch.
 
-    This is the sw-batch regression the pre-launch config fallback used to
-    mishandle: a ``K == 1`` release with ``config.max_batch_size = 8`` was
-    treated as batched and rejected for ``global4``. Post-launch the true
-    ``k_per_model = 1`` classifies the artifact correctly.
+    The pre-launch config fallback used to mishandle this: a ``K == 1`` release
+    with ``config.max_batch_size = 8`` was treated as batched and rejected for
+    ``global4``. Post-launch the true ``k_per_model = 1`` classifies the
+    artifact correctly. (The model load itself refuses ``--batch-size 8`` on a
+    non-batch LLM MXQ; this guard must still not misfire.)
     """
     _stub_autoconfig(monkeypatch, _StubConfig(max_batch_size=8))
 

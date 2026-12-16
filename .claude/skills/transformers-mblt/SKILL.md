@@ -53,10 +53,15 @@ description: >-
 - `MobilintNPUBackend` hosts `N` `qbruntime.Model` slots; `max_batch_size` is the aggregate batch
   capacity `N * K`, where `K` is the compiled MXQ batch axis probed from slot 0. The backend
   launches `N = ceil(max_batch_size / K)` slots and distributes them round-robin across the
-  unique devices referenced by the canonical target strings. A non-batch MXQ (`K == 1`) with
-  logical `B > 1` fans into `N = B` slots dispatched in parallel via
-  `MobilintNPUBackend.infer_slot`; a batched MXQ (`K > 1`) reuses hardware batching until
-  `N * K >= max_batch_size`. Beam search paths stay `N = 1`.
+  unique devices referenced by the canonical target strings. A batched MXQ (`K > 1`) reuses
+  hardware batching until `N * K >= max_batch_size`. Beam search paths stay `N = 1`.
+- `modeling_utils.create_npu_backend` resolves `max_batch_size` once, on the first model load, for
+  MXQs with KV cache layers: without a caller value the `config.json` value is replaced by `K`; a
+  value passed to `from_pretrained` (marked by `mark_explicit_max_batch_size` in the config
+  `from_dict` paths) must be at most `K` or a multiple of `K`, and `1` when `K == 1`, because
+  `qbruntime.BatchParam` needs a cache compiled with a batch axis. MXQs without KV cache layers
+  (vision towers, encoders) keep the requested value, so a `K == 1` MXQ still fans out to
+  `N = max_batch_size` slots there.
 - `dev_no` is syntactic sugar for the device-prefix component of the canonical target strings.
   Scalar pins one device, a list expands to multiple devices. Read the canonical target lists
   (`_target_cores_serialized` / `_target_clusters_serialized`, or the public accessors) at
