@@ -117,6 +117,9 @@ description: >-
   compatibility alias) pairs the vision MXQ, text
   MXQ, and processor. Dynamic releases accept video and per-prompt multi-image; static releases
   reject both with `NotImplementedError`. Batched single-image prompts are always allowed.
+  Static releases whose `config.json` records `static_image_token_offset` / `static_image_token_length` reject
+  other prompt layouts through the shared `utils/static_image_layout.py::check_static_image_slots`; releases
+  without them warn once instead of guessing a layout.
   `sync_dynamic_vision_from_model()` is only needed when a runtime `vision_mxq_path=` override
   diverges from the shipped config. Full contract, override flow, and `vision_output_order`
   handling (including `MBLT_VISION_OUTPUT_ORDER` env override) live in
@@ -125,6 +128,18 @@ description: >-
   A static (single-input) vision MXQ ships in one of two layouts, detected by width in
   `_resolve_static_input_layout`: folded `(1, N, 1536)` from qbcompiler 1.4 (`vision` part
   without side inputs) or legacy repreprocessed `(1024, 64, 6)`. Keep both paths.
+- Qwen3.5 contract (`models/qwen3_5`): the language model is one qbcompiler `--part pair` MXQ whose Gated DeltaNet
+  recurrent states and convolution histories are on-device `FixedTailCache` buffers, not MXQ I/O.
+  `MobilintQwen3_5PairDecoderMixin._reset_recurrent_state_of_new_rows` binds every row that starts a sequence (cache
+  length 0, or no cache) and zeroes its slot with `reset_fixed_tail_cache_memory` before the first infer; residency
+  moves the state with the KV because cache dumps cover every cache buffer. A row cannot rewind (`cache_size`
+  below its written length): `MobilintRecurrentStateCache` tracks each row's `state_length` and the forward refuses it. Static vision-language releases bake one prompt layout
+  (`static_image_size`, `static_image_token_offset`, `static_image_token_length` in `config.json`, no defaults);
+  `check_static_prompt_layout` rejects every other layout, including text-only prompts. The hardware-free tests run
+  the classes against `tests/transformers/_qwen3_5_reference.py`, which computes the MXQs with a tiny upstream
+  Qwen3.5 and fails on a sequence started without a reset; keep greedy output equal to upstream.
+  Its temporary `vision_output_r1_path` transforms raw vision outputs only; keep text offline-rotated and leave the
+  opt-in unset for already-folded vision (see the API reference's Qwen3.5 section).
 - Mixture-of-Experts contract (Qwen3-MoE): `MobilintMixtureOfExpertsConfigMixin` /
   `MobilintMixtureOfExpertsModelMixin` / `MobilintMixtureOfExpertsGenerationMixin` /
   `MobilintMixtureOfExpertsCache` pair like the EAGLE-3 mixins, and
@@ -154,6 +169,22 @@ description: >-
   sets it (to `None` without a cache). Keep `moe_shared_output_order` authoritative; the
   quantization-scale detection is the fallback and the cross-check, and
   `scripts/pack_moe_mxq.py --config` derives it from the MXQs at packaging time.
+- D1 contract (`models/d1`): the prompt is the checkpoint's own `prompt.py`, which the model folder and Hub repository
+  ship unmodified; `prompt_d1.py` imports it at runtime and holds only glue. The
+  `test_token_rows_equal_the_upstream_runner` parity test runs the upstream runner from a local snapshot, so run it
+  after any glue change; CPU tests use the stand-in `tests/transformers/decision/fixtures/prompt.py`. One question is
+  tokenized as one prompt, several as the prefix plus each question's tokens, as upstream does. A lock serializes
+  requests; `launch()`, `dispose()` and `forward()` drop the held trunk. `D1_TASK` (`models/d1/__init__.py`) is the one
+  place the Hub task tag lives. The trunk (shared prefix) is prefilled once; the `FixedTailCache`
+  buffers are snapshotted after it and restored before every branch. `plan_chunks` keeps every infer call's length
+  off `0`/`63` mod 64 in global core modes, because LFM2 hybrid graphs hang the NPU there. Only a branch's final call
+  is zero-padded. Do not vendor upstream d1 code: it is LFM Open License v1.0, not BSD.
+- Encoder contract (`models/bert` embedding classes, `models/xlm_roberta`, `utils/encoder_utils.py`): the MXQ is the
+  encoder body (plus the reranker's classifier) on one unpadded sequence with a dynamic length and no attention mask.
+  Every row runs alone on its `attention_mask` positions, so never feed padded rows to the MXQ. The embedder and
+  reranker repositories ship their own proxies (`proxy_bert_embedding.py`, `proxy_xlm_roberta.py`); do not add their
+  classes to `proxy_bert.py`, which the `mobilint/bert-*` repositories ship. `scripts/build_encoder_hf_package.py`
+  builds their Hub folders for `aries-rb` or `--target-device regulus-rb-usb` (single core, `target_cores ["0:0"]`).
 - Preserve local style in `transformers_mblt/models` and `transformers_mblt/utils`; they are
   excluded from repository-wide Ruff checks.
 
@@ -245,6 +276,22 @@ description: >-
   `accept_length` there counts drafts accepted while `tokens_per_step` here counts
   `drafts + 1` (the forced base root token per step). Use `tokens_per_step` when comparing to
   paper-style acceptance numbers.
+
+## DFlash Workflow
+
+- `models/qwen3_5_dflash/` (`MobilintQwen3_5DFlashConfig` / `MobilintQwen3_5DFlashForCausalLM`) wires
+  `utils/dflash/dflash_utils.py::MobilintDFlashTargetModel` (`base_` backend) and `MobilintDFlashDraftModel`
+  (`draft_` backend) under `MobilintDFlashConfigMixin`; the loop is `utils/dflash/decoding.py::dflash_generate`,
+  which only needs the small target/draft protocols, so tests drive it with host fakes.
+- Greedy output must stay exactly the target's greedy output, and sampled output must follow the target's sampling
+  distribution (speculative sampling in `DFlashSampler.accept`; the q of every proposal is fixed before it is
+  drawn). Keep the EOS cut inside a round and the recurrent-state `replay` whenever fewer tokens are kept than were
+  verified. `test_speculative_sampling_follows_the_target_distribution` checks the sampled distribution.
+- Logits come back as `QuantizedLogits` (int8 + one symmetric scale). Greedy takes the int8 argmax and never applies
+  the scale; sampling dequantizes only the rows it reads. `_logits_scale` falls back to float32 readback when an MXQ's
+  logits scale is not uniform, symmetric and positive, since only then is the int8 argmax the float argmax.
+- The target embedding table is `embed_tokens @ R` in float32; never cast it to a 16-bit type. Releases keep
+  `"torch_dtype": "float32"` in `config.json` so loading does not narrow it. The draft table may be bfloat16.
 
 ## Validate Proportionately
 

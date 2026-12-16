@@ -203,8 +203,10 @@ for older artifacts and callers:
   in the text decoder. Supports single-image, per-prompt multi-image, and video inputs.
 - `is_dynamic=False` (static-vision release): the text decoder has a baked M-RoPE layout.
   Each prompt must put its image at the position used when compiling that MXQ, including in batched
-  prompts (`[[img_1], [img_2], ...]`). The processor does not verify this position against the MXQ;
-  a different layout can produce incorrect results. Video and per-prompt multi-image inputs are rejected.
+  prompts (`[[img_1], [img_2], ...]`). When `config.json` records that position
+  (`static_image_token_offset`, `static_image_token_length`), the model rejects other layouts, such as a
+  system prompt or text before the image; otherwise it warns once. Video and per-prompt multi-image inputs
+  are rejected.
 
 `AutoProcessor.from_pretrained` reads `config.is_dynamic` from the shipped `config.json` and
 mirrors it onto `MobilintQwen3VLProcessor` and its video processor. Older configs that only carry
@@ -568,6 +570,170 @@ not validated on NPU builds: the decoded audio of the Aries-RB build is not inte
 the end-of-audio code. When `generate()` receives only `input_features` (the pipeline path), audio longer
 than the encoder window (10 s) is transcribed window by window and the tokens are joined; a prompt built by the
 processor for such a clip concatenates the windows' embeddings into one sequence instead.
+
+### D1 decision model
+
+`mobilint-d1` runs LiquidAI's [d1-3B](https://huggingface.co/LiquidAI/d1-3B) decision model. A decision reads a state
+(text, JSON, pictures, or pictures alone) and named questions and returns calibrated, typed answers in one forward pass
+with no generated tokens. The LFM2 text graph runs on the NPU and maps input embeddings to the final hidden state; the
+vision graph (vision tower and projector) runs on the NPU too and turns each picture into image-token features. The
+token embedding lookup, the picture preprocessing and the answer readout run on the host: each option is scored with
+the tied head rows of its tokens, and the answer is a softmax over the options. The model folder holds the two `.mxq`
+files (`d1-3B.mxq`, `d1-3B-vision.mxq`), `model.safetensors` with the embedding table, the tokenizer, and the
+checkpoint's unmodified `prompt.py` and `LICENSE`.
+
+The prompt format, the question classes, and the option readout are the checkpoint's own `prompt.py`. The model
+imports it from the model folder (or, for a Hub id, from the repository snapshot, also under `trust_remote_code=True`)
+on first use; `transformers-mblt` holds only the glue that calls it, so the prompt matches upstream token for token.
+
+`MobilintD1Model` has the upstream System One API and returns the same shapes:
+
+- `system_one(state, questions, images=None)` takes named questions (and a list of pictures) and returns
+  `{"answers": {name: answer}, "usage": {"input_tokens": n, "output_tokens": 0}}`.
+- `system_one_batch([(state, questions[, images]), ...])` returns one such response per request.
+- `probabilities(state, questions, images=None)` and `probabilities_batch(requests)` return each question's
+  distribution over its options, in question order (`[P(yes), P(no)]` for a `noul`).
+- `render(state, question)` returns the prompt text, and `tokens(state, questions)` the longest prompt in tokens.
+- `model.calibration = obj` applies upstream's calibration hook (`obj.apply(question, scores)` on the options'
+  log-probabilities), as upstream's `calibration=` argument does.
+
+Not provided: upstream's `plan_batches` / `token_budget` and `compile` options, which tune its GPU batching.
+
+A state is a string, any JSON value, or `None`. Questions follow the Decision Index schema: `noul` (yes or no),
+`choice` (`criteria` maps names to descriptions), and `score` (2 to 10 levels, lowest first).
+
+```python
+import transformers_mblt
+from transformers import AutoModel
+
+transformers_mblt.register()
+model = AutoModel.from_pretrained("mobilint/d1-3B")
+questions = {
+    "refund": {"type": "noul", "instructions": "Is the customer asking for a refund?"},
+    "team": {
+        "type": "choice",
+        "instructions": "Which team should handle this?",
+        "criteria": {"billing": "Charges, refunds, invoices", "technical": "App or site faults"},
+    },
+    "urgency": {"type": "score", "instructions": "How urgent is this?", "criteria": ["Can wait", "Today", "Now"]},
+}
+print(model.system_one("I was charged twice this month, please refund one of them.", questions))
+print(model.system_one(None, {"person": {"type": "noul", "instructions": "Is there a person in the picture?"}},
+                       images=["photo.jpg"]))
+model.dispose()
+```
+
+Pictures are `PIL.Image` objects, file paths, or uint8 arrays. Each is letterboxed on the host into one 512x512 square
+(bicubic, aspect kept, centred on black, normalized to [-1, 1]) and read as 256 image tokens, which open the user turn
+as the checkpoint's chat template places them. For a 512x512 picture the pixels and tokens equal upstream's processor;
+a larger picture is not split into tiles as upstream's processor does, so it is read at 512x512. The vision MXQ runs in
+the text MXQ's core mode. A model folder without a vision MXQ (no `vision_mxq_path` in its config) is text-only and
+raises `NotImplementedError` for pictures.
+
+Questions take upstream's Decision Index form: a missing or unknown `type` is a `choice` question, and a request
+without questions answers nothing and runs nothing on the NPU (its usage still counts the state's tokens), as upstream.
+
+Several questions on one state share one prefill of the state; each question then continues from it. The last state
+stays on the device, so a later call on the same state (and the same pictures) prefills only its questions; `reset_context()`, `launch()`,
+`dispose()`, and a plain `forward()` forget it. The device holds one state at a time, so a lock serializes requests:
+calls from several threads are safe and run one after another.
+
+A prompt (state, pictures and question) may use
+the KV capacity the MXQ reports (16,382 tokens for the 16K Aries build); a longer prompt raises `ValueError`.
+A prefill call takes longer the deeper it starts in the KV. On Aries a 2K call starting at 12K tokens takes about
+13.6 s in `single`, 11.6 s in `global4` and 5.9 s in `global8`, so in `single` and `global4` a prompt past about 8K
+tokens needs a longer watchdog than qbruntime's default 10 s (`QBRUNTIME_NPU_TIMEOUT_MS=30000`). Prefill runs in
+infer calls of at most `npu_prefill_chunk_size` tokens (2,048), except that in `global4` and `global8` no call has a
+length of 0 or 63 modulo 64, because LFM2 hybrid graphs hang the NPU there: those modes prefill in calls of at most
+2,046 tokens. The Aries build's two MXQs are compiled with inference scheme `all`: its config selects `global8`, and
+`core_mode="global4"` or `core_mode="single"` (with `target_clusters` / `target_cores`) load the same MXQs.
+
+`scripts/build_d1_hf_package.py` assembles the model folder from a compiled D1 package (`model.yaml` with
+`kind: decision`, `model.mxq`, `token_table.npy`, the tokenizer, and `prompt.py`) and the vision MXQ with its layout
+(`--vision-mxq`, `--vision-layout`). It reads the KV capacity from the text MXQ through qbruntime (without
+launching it) and writes the whole model card;
+the measured sections (quantization, calibration sources, fidelity) come from a JSON file passed as `--card-facts`.
+
+The base model is licensed under the LFM Open License v1.0, which limits commercial use by organizations with annual
+revenue of USD 10 million or more. The model repository ships that license.
+
+### Embedders and rerankers
+
+`MobilintBertEmbeddingModel` (`model_type` `mobilint-bert-embedding`, `AutoModel`) runs BERT sentence embedders such
+as multilingual E5, and `MobilintXLMRobertaForSequenceClassification` (`mobilint-xlm-roberta`,
+`AutoModelForSequenceClassification`) runs XLM-RoBERTa cross-encoders such as the BGE rerankers. Their MXQs hold the
+encoder body (and the reranker's classification head) and take the embedding-layer output of one sequence with a
+dynamic length and no attention mask. The embedding lookup runs on the host, and each sequence of a batch runs on its
+own without its padding, so position ids restart per sequence as upstream's do and padding on either side never
+reaches the attention.
+
+```python
+import torch
+import transformers_mblt
+from transformers import AutoModel, AutoTokenizer
+
+transformers_mblt.register()
+tokenizer = AutoTokenizer.from_pretrained("mobilint/multilingual-e5-small-ko-v2")
+model = AutoModel.from_pretrained("mobilint/multilingual-e5-small-ko-v2")
+batch = tokenizer(["query: ...", "passage: ..."], padding=True, return_tensors="pt")
+hidden = model(**batch).last_hidden_state  # zeros at padded positions
+mask = batch["attention_mask"].unsqueeze(-1).float()
+embeddings = torch.nn.functional.normalize((hidden * mask).sum(1) / mask.sum(1), dim=-1)
+```
+
+The reranker returns `logits` of shape `(batch, num_labels)`; for a BGE reranker, `sigmoid(logits[:, 0])` is the
+relevance of each (query, passage) pair. A sequence may hold up to `model.max_length` tokens: the position table,
+capped by the MXQ's input width. `labels`, `inputs_embeds` and `position_ids` are not supported.
+
+`scripts/build_encoder_hf_package.py --kind embedder|reranker` assembles the Hub folder from the compiled MXQ (with
+its `<mxq>.config.json` compile record) and a local snapshot of the base model: the config, the embedding-layer
+weights, the tokenizer files, the proxy and the model card (measured sections from `--card-facts`). The MXQ is for
+`aries-rb` by default; `--target-device regulus-rb-usb` takes a single-scheme MXQ for a REGULUS USB board and writes
+`core_mode: single`. The card's licence comes from the snapshot's model card, or `--license`. The output folder
+must be empty, so no file of an earlier build is uploaded with it.
+
+### Qwen3.5
+
+Requires Transformers 5.2 or later and qbruntime 1.6.0 or later.
+
+| Release | Auto class | MXQs |
+| --- | --- | --- |
+| Text only | `AutoModelForCausalLM` | language |
+| Static vision-language | `AutoModelForImageTextToText` | language, vision |
+
+The language MXQ holds prefill and decode in one file and keeps the Gated DeltaNet recurrent state on the device, so
+beam search, assistant models and cropping a cache are not supported.
+
+A static vision-language release is compiled for one image size and one prompt layout, recorded in `config.json`
+(`static_image_size`, `static_image_token_offset`, `static_image_token_length`). Each prompt must start with exactly
+one image; the processor resizes it to `static_image_size`. Video, several images, a system prompt, text before the
+image and text-only prompts are rejected; use the text-only release for text. Dynamic releases are not supported yet.
+
+For a raw-vision MXQ paired with an offline-rotated FP32 text table, the temporary opt-in
+`vision_output_r1_path` (`vision_config.output_r1_path`) selects a data-only finite float64 `.npy` matrix of shape
+`(out_hidden_size, out_hidden_size)`. Its path is absolute or relative to the same Model snapshot/revision.
+Each image's MXQ output alone is transformed once on CPU as FP64 `V @ R` → FP32. Text lookup and decoder inputs
+are not rotated. Leave this field unset for a vision MXQ already folded into the text table's basis, to avoid
+rotating its output twice. Keep the packaged text table and its loading dtype FP32.
+
+### DFlash speculative decoding (Qwen3.5)
+
+`MobilintQwen3_5DFlashForCausalLM` (`model_type` `mobilint-qwen3_5-dflash`, `AutoModelForCausalLM`) pairs a Qwen3.5
+target MXQ with a [DFlash](https://github.com/z-lab/dflash) block-draft MXQ and loads like the other Hub models in the
+Quick Start. Each round the draft proposes 15 tokens in one call from eight target layers' outputs, and the target
+verifies them in one call and replays its Gated DeltaNet state to the accepted length.
+
+`generate` runs batch size 1 without padding. Greedy decoding keeps only tokens that are the target's argmax, taken on
+the int8 logits without dequantizing them; the NPU's logits for a position can move by one int8 step with its place
+in a verification call, so near-ties may resolve differently from a token-by-token run. `do_sample=True` applies
+`temperature`, `top_k` and `top_p` and accepts proposals by speculative sampling, so the output follows the target's
+sampling distribution; with `top_k` it finds the top-k on the int8 values and dequantizes only those tokens. Any other setting raises `NotImplementedError`, whether passed to `generate` or set
+in `generation_config`: beam search, `assistant_model`, custom `logits_processor` or `stopping_criteria`,
+`min_new_tokens`, `suppress_tokens`, `repetition_penalty` and unknown keyword arguments. A `streamer` receives each
+round's tokens, and `model.last_dflash_stats` reports the rounds and tokens per round of the last call.
+The prompt plus `max_new_tokens` plus 16 must fit `npu_max_cache` (4,093 for the 9B build). The target and draft
+backends take the EAGLE-3 `base_` and `draft_` prefixes; unprefixed NPU keyword arguments apply to both.
+`scripts/build_dflash_hf_package.py` assembles a Hub folder from a compiled package and the upstream snapshots.
 
 ## Host-Side Sampling
 

@@ -19,6 +19,8 @@ def test_register_is_idempotent_and_covers_every_importable_architecture() -> No
     expected = set(_registry.registered_architectures())
     if importlib.util.find_spec("transformers.models.qwen3_vl") is None:
         expected.discard("qwen3_vl")
+    if importlib.util.find_spec("transformers.models.qwen3_5") is None:
+        expected.discard("qwen3_5")
     assert expected <= set(first)
 
 
@@ -27,10 +29,44 @@ def test_register_exposes_mobilint_model_types_to_auto_config() -> None:
 
     transformers_mblt.register()
     for model_type in (
-        "mobilint-llama", "mobilint-qwen2", "mobilint-qwen2_vl", "mobilint-whisper", "mobilint-bert",
-        "mobilint-sarashina2_vision", "mobilint-exaone-eagle3",
+        "mobilint-llama",
+        "mobilint-qwen2",
+        "mobilint-qwen2_vl",
+        "mobilint-whisper",
+        "mobilint-bert",
+        "mobilint-sarashina2_vision",
+        "mobilint-d1",
+        "mobilint-exaone-eagle3",
+        "mobilint-qwen3_5-dflash",
+        "mobilint-bert-embedding",
+        "mobilint-xlm-roberta",
     ):
         assert model_type in CONFIG_MAPPING
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("transformers.models.qwen3_5") is None, reason="Qwen3.5 needs transformers>=5.2.0"
+)
+def test_register_exposes_qwen3_5_to_auto_classes() -> None:
+    from transformers import AutoModelForCausalLM, AutoModelForImageTextToText
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    assert "qwen3_5" in transformers_mblt.register()
+    assert {"mobilint-qwen3_5", "mobilint-qwen3_5_text"} <= set(CONFIG_MAPPING)
+
+    from transformers_mblt.models.qwen3_5 import (
+        MobilintQwen3_5Config,
+        MobilintQwen3_5ForCausalLM,
+        MobilintQwen3_5ForConditionalGeneration,
+        MobilintQwen3_5Processor,
+        MobilintQwen3_5TextConfig,
+    )
+
+    assert AutoModelForCausalLM._model_mapping[MobilintQwen3_5TextConfig] is MobilintQwen3_5ForCausalLM
+    assert AutoModelForImageTextToText._model_mapping[MobilintQwen3_5Config] is MobilintQwen3_5ForConditionalGeneration
+    from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
+
+    assert PROCESSOR_MAPPING[MobilintQwen3_5Config] is MobilintQwen3_5Processor
 
 
 def test_register_exposes_lfm2_audio_to_auto_models() -> None:

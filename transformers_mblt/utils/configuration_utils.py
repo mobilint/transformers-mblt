@@ -32,6 +32,7 @@ __all__ = [
     "MobilintEncoderDecoderConfigMixin",
     "MobilintVisionTextConfigMixin",
     "MobilintEagle3ConfigMixin",
+    "MobilintDFlashConfigMixin",
     "MobilintMixtureOfExpertsConfigMixin",
     "NPUTargetSpec",
     "_normalize_npu_target_kwargs",
@@ -1304,6 +1305,166 @@ class MobilintEagle3ConfigMixin(PretrainedConfig):
         output.update(self.draft_npu_backend.to_dict(prefix="draft_"))
         output.update(self.fc_npu_backend.to_dict(prefix="fc_"))
         return output
+
+
+class MobilintDFlashConfigMixin(PretrainedConfig):
+    """Config mixin for DFlash block-draft models with ``base_`` (target) and ``draft_`` backends.
+
+    Mirrors :class:`MobilintEagle3ConfigMixin` without the ``fc_`` backend: a DFlash draft MXQ takes the
+    concatenated target hidden features directly. Unprefixed NPU kwargs fan out to both backends, and every
+    ``base_*`` / ``draft_*`` field is a property that forwards to its backend.
+    """
+
+    _DFLASH_BACKEND_PREFIXES = ("base_", "draft_")
+    _DFLASH_BACKEND_FIELDS = MobilintEagle3ConfigMixin._EAGLE3_BACKEND_FIELDS
+
+    @classmethod
+    def _get_draft_config_class(cls) -> type[PretrainedConfig]:
+        return PretrainedConfig
+
+    def _init_or_coerce_draft_config(self, draft_config: Any | None) -> None:
+        draft_config_cls = self._get_draft_config_class()
+        if draft_config is None:
+            draft_config = draft_config_cls()
+        elif isinstance(draft_config, dict):
+            draft_config = draft_config_cls(**draft_config)
+        elif not isinstance(draft_config, draft_config_cls):
+            raise TypeError(
+                f"draft_config must be None, dict, or {draft_config_cls.__name__}; got {type(draft_config).__name__}"
+            )
+        self.draft_config = draft_config
+        self.draft_config.name_or_path = self.name_or_path
+
+    def _ensure_dflash_npu_backends(self, kwargs: dict[str, Any]) -> None:
+        for prefix in self._DFLASH_BACKEND_PREFIXES:
+            if hasattr(self, f"{prefix}npu_backend"):
+                continue
+            backend_kwargs: dict[str, Any] = {}
+            for field_name in self._DFLASH_BACKEND_FIELDS:
+                if f"{prefix}{field_name}" in kwargs:
+                    backend_kwargs[f"{prefix}{field_name}"] = kwargs[f"{prefix}{field_name}"]
+                elif field_name in kwargs:
+                    backend_kwargs[f"{prefix}{field_name}"] = kwargs[field_name]
+            _normalize_npu_target_kwargs(backend_kwargs, prefix=prefix)
+            setattr(self, f"{prefix}npu_backend", MobilintNPUBackend.from_dict(backend_kwargs, prefix=prefix))
+        for prefix in (*self._DFLASH_BACKEND_PREFIXES, ""):
+            _pop_consumed_backend_kwargs(kwargs, prefix=prefix)
+
+    def __init__(self, **kwargs):
+        draft_config = kwargs.pop("draft_config", None)
+        self._ensure_dflash_npu_backends(kwargs)
+        super().__init__(**kwargs)
+        self._init_or_coerce_draft_config(draft_config)
+
+    def __post_init__(self, **kwargs: Any) -> None:
+        draft_config = kwargs.pop("draft_config", getattr(self, "draft_config", None))
+        self._ensure_dflash_npu_backends(kwargs)
+        super().__post_init__(**kwargs)
+        self._init_or_coerce_draft_config(draft_config)
+
+    @PretrainedConfig.name_or_path.setter
+    def name_or_path(self, value: str):
+        PretrainedConfig.name_or_path.fset(self, value)
+        draft_config = getattr(self, "draft_config", None)
+        if draft_config is not None:
+            draft_config.name_or_path = value
+
+    @classmethod
+    def from_dict(
+        cls: type[SpecificPretrainedConfigType], config_dict: dict[str, Any], **kwargs
+    ) -> Union[
+        "MobilintDFlashConfigMixin",
+        tuple["MobilintDFlashConfigMixin", dict[str, Any]],
+    ]:
+        """Buffer ``base_*`` / ``draft_*`` NPU kwargs across HF's ``from_dict``, as in
+        :meth:`MobilintEagle3ConfigMixin.from_dict`. Unprefixed NPU kwargs (``from_pretrained(path, dev_no=1)``) apply
+        to both backends, and a prefixed one overrides them for its backend."""
+        return_unused_kwargs = kwargs.pop("return_unused_kwargs", False)
+        shared = _split_npu_backend_kwargs(kwargs, prefix="")
+        subs = {
+            prefix: {**shared, **_split_npu_backend_kwargs(kwargs, prefix=prefix)}
+            for prefix in cls._DFLASH_BACKEND_PREFIXES
+        }
+
+        config, unused_kwargs = super().from_dict(
+            config_dict, return_unused_kwargs=True, **kwargs
+        )  # type: ignore[misc]
+
+        for prefix, sub in subs.items():
+            _apply_npu_backend_kwargs(
+                config,
+                sub,
+                prefix=prefix,
+                resolve_backend=lambda c, p=prefix: getattr(c, f"{p}npu_backend"),
+            )
+
+        if return_unused_kwargs:
+            return config, unused_kwargs
+        return config
+
+    def _remove_keys_not_serialized(self, d: dict[str, Any]) -> None:
+        for prefix in self._DFLASH_BACKEND_PREFIXES:
+            _ = d.pop(f"{prefix}npu_backend", None)
+        super()._remove_keys_not_serialized(d)
+
+    def to_dict(self):
+        output = super().to_dict()
+        for prefix in self._DFLASH_BACKEND_PREFIXES:
+            output.update(getattr(self, f"{prefix}npu_backend").to_dict(prefix=prefix))
+        return output
+
+
+def _install_dflash_backend_properties() -> None:
+    """Add the ``base_*`` / ``draft_*`` forwarding properties to :class:`MobilintDFlashConfigMixin`.
+
+    Same getters and setters as the hand-written :class:`MobilintEagle3ConfigMixin` ones; ``target_device``
+    routes through :func:`_rebuild_backend_for_target_device`.
+    """
+
+    def backend_field(backend_attr: str, field: str, *, minimum: Optional[int] = None) -> property:
+        def fget(self):
+            return getattr(getattr(self, backend_attr), field)
+
+        def fset(self, value):
+            setattr(getattr(self, backend_attr), field, value if minimum is None else max(minimum, value))
+
+        return property(fget, fset)
+
+    def target_list(backend_attr: str, field: str, serialize: Callable[[MobilintNPUBackend], list]) -> property:
+        def fget(self):
+            return serialize(getattr(self, backend_attr))
+
+        def fset(self, values):
+            setattr(getattr(self, backend_attr), field, values)
+
+        return property(fget, fset)
+
+    def target_device(backend_attr: str, prefix: str) -> property:
+        def fget(self):
+            return getattr(self, backend_attr).target_device
+
+        def fset(self, value):
+            rebuilt = _rebuild_backend_for_target_device(getattr(self, backend_attr), value, prefix=prefix)
+            setattr(self, backend_attr, rebuilt)
+
+        return property(fget, fset)
+
+    for prefix in MobilintDFlashConfigMixin._DFLASH_BACKEND_PREFIXES:
+        backend_attr = f"{prefix}npu_backend"
+        properties = {
+            "dev_no": backend_field(backend_attr, "dev_no"),
+            "core_mode": backend_field(backend_attr, "core_mode"),
+            "mxq_path": backend_field(backend_attr, "mxq_path"),
+            "max_batch_size": backend_field(backend_attr, "max_batch_size", minimum=1),
+            "target_device": target_device(backend_attr, prefix),
+            "target_cores": target_list(backend_attr, "target_cores", _serialized_target_cores),
+            "target_clusters": target_list(backend_attr, "target_clusters", _serialized_target_clusters),
+        }
+        for field, prop in properties.items():
+            setattr(MobilintDFlashConfigMixin, f"{prefix}{field}", prop)
+
+
+_install_dflash_backend_properties()
 
 
 class MobilintMixtureOfExpertsConfigMixin(PretrainedConfig):

@@ -1,9 +1,25 @@
 # Changelog
 
-## 0.8.0
+## Unreleased
 
 ### Added
 
+- Static Qwen3-VL releases whose `config.json` records `static_image_token_offset` and
+  `static_image_token_length` (as `mobilint/Qwen3-VL-2B-Instruct-static-256x256-Batch16-aries-rb` does) reject
+  prompts whose image placeholders are not at those KV slots, such as a system prompt or text before the image, instead
+  of running them with wrong positions. Releases without the fields log a warning once.
+- Qwen3.5 (Transformers 5.2+, qbruntime 1.6.0+): `MobilintQwen3_5ForCausalLM` for text-only releases and
+  `MobilintQwen3_5ForConditionalGeneration` for static vision-language releases. Dynamic releases are not supported yet.
+- Qwen3.5 raw-vision packages may opt into `vision_output_r1_path` to transform only vision MXQ outputs into the
+  offline-rotated text table's basis. Already-folded vision releases and all text/decoder paths stay unchanged.
+- DFlash speculative decoding for Qwen3.5 (`mobilint-qwen3_5-dflash`): `MobilintQwen3_5DFlashForCausalLM` pairs a
+  Qwen3.5 target MXQ with a DFlash block-draft MXQ. The draft proposes 15 tokens per call from eight target layers'
+  outputs, the target verifies them in one call and replays its Gated DeltaNet state to the accepted length
+  (batch size 1). Greedy `generate` returns exactly the target's greedy output and reads the int8 logits without
+  dequantizing them; `do_sample=True` (temperature, top-k, top-p) uses speculative sampling, so the output follows the
+  target's sampling distribution. `last_dflash_stats` reports the rounds and
+  tokens per round. `scripts/build_dflash_hf_package.py` assembles the Hub folder from a compiled package and the
+  upstream target and draft snapshots.
 - Mixture-of-Experts releases compiled as one qbruntime MXQ package (`.mxqpkg`, `config.moe_mxq_package`). Loading
   one needs mobilint-qb-runtime 1.6.0 (`qbruntime.ModelPackage`), which is not published yet; an older runtime
   raises a clear error for such a release and every other release keeps working. `MobilintMixtureOfExpertsNPUBackend`
@@ -33,10 +49,38 @@
   release's capacity. `MobilintMixtureOfExpertsGenerationMixin._require_single_batch` is kept as an alias of
   `_require_batch_size`.
 
-## 0.7.3
+## 0.8.0
 
 ### Added
 
+- D1 (`mobilint-d1`): `MobilintD1Model` runs LiquidAI's d1-3B decision model with its LFM2 text graph and its vision
+  graph (vision tower and projector) on the NPU, and the embedding lookup, picture preprocessing and option readout on
+  the host. It provides the upstream System One API (`system_one`,
+  `system_one_batch`, `probabilities`, `probabilities_batch`) with the same answer shapes, plus `render`, `tokens` and
+  the `calibration` hook. The prompt is the checkpoint's own `prompt.py`, loaded from the model folder or Hub snapshot
+  at runtime. Several questions on one state share one state prefill, and a later call on the same state reuses it.
+  A lock serializes requests. Prompts may fill the KV capacity the MXQ reports (16,382 tokens for the 16K Aries build; past about 8K tokens `single` and `global4` need `QBRUNTIME_NPU_TIMEOUT_MS` above the default 10 s); prefill calls stay at most 2,048 tokens
+  (2,046 in `global4`/`global8`, which avoid call lengths of 0 or 63 modulo 64). The Aries build runs in `global8`
+  (default), `global4` and `single`. `images=` takes pictures, as upstream: each is letterboxed into one 512x512 input
+  and read as 256 image tokens at the head of the user turn, and the vision MXQ runs in the text MXQ's core mode. A
+  model folder without a vision MXQ is text-only and raises `NotImplementedError` for pictures.
+  `scripts/build_d1_hf_package.py` assembles the Hub folder (`d1-3B.mxq`, `d1-3B-vision.mxq`), model card included,
+  from a compiled D1 package and its vision MXQ. D1 is listed under `image-text-to-text`, upstream's Hub task. The VLM benchmarks leave D1 out of their default
+  model lists, since it does not generate.
+- Encoder models for retrieval: `MobilintBertEmbeddingModel` (`mobilint-bert-embedding`, `AutoModel`,
+  `feature-extraction`) for BERT sentence embedders such as multilingual E5, and
+  `MobilintXLMRobertaForSequenceClassification` (`mobilint-xlm-roberta`, `AutoModelForSequenceClassification`,
+  `text-classification`) for XLM-RoBERTa cross-encoders such as the BGE rerankers. The embedding lookup runs on the
+  host and the encoder body (and the reranker's classification head) on the NPU; each sequence of a batch runs on its
+  own without its padding, so position ids restart per sequence as upstream's do. The embedder returns
+  `last_hidden_state` with zeros at padded positions for mask-weighted pooling. New Hub repositories carry their own
+  proxies (`proxy_bert_embedding.py`, `proxy_xlm_roberta.py`), so the `mobilint/bert-*` repositories keep theirs.
+  `scripts/build_encoder_hf_package.py` assembles either Hub folder, model card included, from the compiled MXQ and
+  the upstream snapshot, for `aries-rb` or, with `--target-device regulus-rb-usb`, a REGULUS USB board (single core).
+- Hub folder scripts follow the published cards: the card's `language` comes from the base model's card, and the
+  encoder folders ship the base licence as `LICENSE` (the snapshot's, `--license-file`, or the bundled Apache-2.0
+  text) with optional upstream attribution in the Licence section. The D1 config no longer carries the internal
+  `mblt_recipe` key.
 - EXAONE 3.5 EAGLE-3 speculative decoding: `MobilintExaoneEagle3Config` / `MobilintExaoneEagle3ForCausalLM`
   (`model_type` `mobilint-exaone-eagle3`, `transformers_mblt/models/exaone_eagle3/`) wire the EXAONE 3.5 base body,
   the Llama-family one-block draft, and the FC projector on the shared EAGLE-3 mixins, for the
