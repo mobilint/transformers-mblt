@@ -182,8 +182,8 @@ class MobilintQwen3ASRTextModel(
         # slot count rather than only the shape of get_cache_mxq_model() (which
         # returns slot 0 as a single qbruntime.Model even when the backend
         # launched N > 1 slots via max_batch_size > K).
-        # TODO(beomsu): consider capping this text backend's max_batch_size to K
-        # at construction time so N>1 slots are never launched for beam decoders.
+        # The load caps this text backend's max_batch_size at K unless the caller
+        # passes a multiple of K (modeling_utils.create_npu_backend); only then is N > 1.
         text_n_slots = self._resolve_text_n_slots()
         expected_mxq_model = self.get_cache_mxq_model()
         if not hasattr(self, "_cache") or not isinstance(self._cache, MobilintBeamCache):

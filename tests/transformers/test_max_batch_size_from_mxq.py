@@ -1,0 +1,273 @@
+"""``max_batch_size`` comes from the MXQ's compiled batch size on the first model load.
+
+:func:`create_npu_backend` replaces the ``config.json`` value of an LLM MXQ (one with KV cache layers) with the cache
+``num_batches`` (``K``), and checks a value the caller passed to ``from_pretrained`` against ``K``. MXQs without KV
+cache layers keep the requested value. The backend below loads ``ceil(max_batch_size / K)`` fake slots the way
+``mblt_npu.MobilintNPUBackend.create`` does.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from types import SimpleNamespace
+
+import pytest
+
+from transformers_mblt.utils.configuration_utils import EXPLICIT_MAX_BATCH_SIZE_ATTR
+from transformers_mblt.utils.modeling_utils import create_npu_backend
+
+
+class _FakeMxq:
+    def __init__(self, num_batches: int, kv_cache: bool) -> None:
+        self._infos = [SimpleNamespace(num_batches=num_batches)] if kv_cache else []
+
+    def get_cache_infos(self):
+        return self._infos
+
+
+class _FakeBackend:
+    mxq_path = "decoder.mxq"
+
+    def __init__(self, max_batch_size: int, *, k: int, kv_cache: bool = True, explicit: bool = False) -> None:
+        self.max_batch_size = max_batch_size
+        self.k, self.kv_cache = k, kv_cache
+        self.mxq_models: list[_FakeMxq] = []
+        self.k_per_model = 1
+        self.loaded_slot_counts: list[int] = []
+        self.disposed = 0
+        if explicit:
+            setattr(self, EXPLICIT_MAX_BATCH_SIZE_ATTR, True)
+
+    def create(self) -> None:
+        self.k_per_model = self.k if self.kv_cache else 1
+        n = max(1, math.ceil(self.max_batch_size / self.k_per_model))
+        self.mxq_models = [_FakeMxq(self.k, self.kv_cache) for _ in range(n)]
+        self.loaded_slot_counts.append(n)
+
+    def dispose(self) -> None:
+        self.mxq_models = []
+        self.disposed += 1
+
+
+@pytest.mark.parametrize(("config_value", "k"), [(1, 16), (16, 16), (16, 1), (1, 1)])
+def test_config_value_is_replaced_by_the_compiled_batch_size(config_value: int, k: int) -> None:
+    backend = _FakeBackend(config_value, k=k)
+    create_npu_backend(backend)
+    assert backend.max_batch_size == k
+    assert backend.loaded_slot_counts == [1]  # one slot read K; a config value of 16 on a K=1 MXQ loads no more
+
+
+def test_a_mismatching_config_value_is_reported(caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.WARNING, logger="transformers_mblt.utils.modeling_utils"):
+        create_npu_backend(_FakeBackend(16, k=1))
+    assert "configured max_batch_size=16 does not match the compiled batch size 1" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level(logging.WARNING, logger="transformers_mblt.utils.modeling_utils"):
+        create_npu_backend(_FakeBackend(16, k=16))
+    assert caplog.text == ""
+
+
+@pytest.mark.parametrize(("requested", "slots"), [(32, [1, 2]), (16, [1]), (4, [1])])
+def test_explicit_value_up_to_or_a_multiple_of_k_is_kept(requested: int, slots: list[int]) -> None:
+    backend = _FakeBackend(requested, k=16, explicit=True)
+    create_npu_backend(backend)
+    assert backend.max_batch_size == requested
+    assert backend.loaded_slot_counts == slots
+    assert len(backend.mxq_models) == slots[-1]
+
+
+@pytest.mark.parametrize(("requested", "k", "allowed"), [(20, 16, "at most 16 or a multiple of 16"), (2, 1, "use 1")])
+def test_explicit_value_that_does_not_fit_is_refused(requested: int, k: int, allowed: str) -> None:
+    backend = _FakeBackend(requested, k=k, explicit=True)
+    with pytest.raises(ValueError, match=allowed):
+        create_npu_backend(backend)
+    assert backend.mxq_models == [] and backend.disposed == 1
+    assert backend.loaded_slot_counts == [1]  # refused after reading K, before loading the other slots
+
+
+def test_mxq_without_kv_cache_keeps_the_requested_slots() -> None:
+    backend = _FakeBackend(4, k=1, kv_cache=False)
+    create_npu_backend(backend)
+    assert backend.max_batch_size == 4
+    assert backend.loaded_slot_counts == [1, 4]
+
+
+def test_requested_value_survives_a_stub_or_failed_create() -> None:
+    stub = _FakeBackend(8, k=16)
+    stub.create = lambda: None  # loads nothing
+    create_npu_backend(stub)
+    assert stub.max_batch_size == 8
+
+    failing = _FakeBackend(8, k=16)
+
+    def _raise() -> None:
+        raise RuntimeError("BadAlloc")
+
+    failing.create = _raise
+    with pytest.raises(RuntimeError):
+        create_npu_backend(failing)
+    assert failing.max_batch_size == 8
+
+
+def test_from_dict_marks_only_caller_values() -> None:
+    from transformers_mblt.models.qwen3.configuration_qwen3 import MobilintQwen3Config
+
+    from_file = MobilintQwen3Config.from_dict({"max_batch_size": 16, "mxq_path": "decoder.mxq"})
+    assert from_file.max_batch_size == 16
+    assert not getattr(from_file.npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+    from_caller = MobilintQwen3Config.from_dict({"max_batch_size": 16, "mxq_path": "decoder.mxq"}, max_batch_size=32)
+    assert from_caller.max_batch_size == 32
+    assert getattr(from_caller.npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+
+def test_from_dict_marks_prefixed_caller_values() -> None:
+    from transformers_mblt.models.qwen3_eagle3.configuration_qwen3_eagle3 import MobilintQwen3Eagle3Config
+    from transformers_mblt.models.qwen3_vl.configuration_qwen3_vl import MobilintQwen3VLConfig
+
+    vlm = MobilintQwen3VLConfig.from_dict({}, text_max_batch_size=16)
+    assert getattr(vlm.text_config.npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+    assert not getattr(vlm.vision_config.npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+    eagle3 = MobilintQwen3Eagle3Config.from_dict({}, base_max_batch_size=1)
+    assert getattr(eagle3.base_npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+    assert not getattr(eagle3.draft_npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+
+def test_unknown_kv_status_keeps_the_requested_value() -> None:
+    backend = _FakeBackend(2, k=1, explicit=True)
+    real_create = backend.create
+
+    def _create_on_old_runtime() -> None:
+        real_create()
+        backend.mxq_models = [SimpleNamespace() for _ in backend.mxq_models]  # no get_cache_infos
+
+    backend.create = _create_on_old_runtime
+    create_npu_backend(backend)
+    assert backend.max_batch_size == 2
+    assert backend.loaded_slot_counts == [1, 2]
+
+
+def test_alloc_error_reports_the_requested_batch_size() -> None:
+    from transformers_mblt._npu import MobilintBackendAllocError
+
+    backend = _FakeBackend(8, k=16)
+
+    def _bad_alloc() -> None:
+        raise MobilintBackendAllocError(
+            phase="create",
+            slot=0,
+            dev=0,
+            succeeded_so_far=0,
+            n_total=1,
+            max_batch_size=backend.max_batch_size,
+            k_per_model=1,
+            original=RuntimeError("BadAlloc"),
+        )
+
+    backend.create = _bad_alloc
+    with pytest.raises(MobilintBackendAllocError, match="max_batch_size=8") as excinfo:
+        create_npu_backend(backend)
+    assert excinfo.value.max_batch_size == 8
+
+
+def test_a_failed_reload_releases_the_backend() -> None:
+    backend = _FakeBackend(32, k=16, explicit=True)
+    real_create = backend.create
+    calls = []
+
+    def _create() -> None:
+        calls.append(None)
+        if len(calls) == 2:
+            raise RuntimeError("BadAlloc on slot 1")
+        real_create()
+
+    backend.create = _create
+    with pytest.raises(RuntimeError, match="slot 1"):
+        create_npu_backend(backend)
+    assert backend.disposed == 2 and backend.mxq_models == []
+
+
+def test_model_init_routes_only_npu_backends_through_create_npu_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    from transformers_mblt._npu import MobilintNPUBackend
+    from transformers_mblt.models.qwen3.configuration_qwen3 import MobilintQwen3Config
+    from transformers_mblt.models.qwen3.modeling_qwen3 import MobilintQwen3ForCausalLM
+    from transformers_mblt.utils import modeling_utils
+
+    routed: list[object] = []
+    monkeypatch.setattr(modeling_utils, "create_npu_backend", routed.append)
+    monkeypatch.setattr(MobilintNPUBackend, "launch", lambda self: None)
+    config = MobilintQwen3Config(
+        vocab_size=16,
+        hidden_size=8,
+        intermediate_size=16,
+        num_hidden_layers=1,
+        num_attention_heads=1,
+        num_key_value_heads=1,
+        head_dim=8,
+        mxq_path="decoder.mxq",
+    )
+    config.name_or_path = "local"
+    model = MobilintQwen3ForCausalLM(config, _internal_call=True)
+    assert routed == [model.npu_backend]
+
+    created: list[None] = []
+    other_backend = SimpleNamespace(create=lambda: created.append(None), launch=lambda: None)
+    monkeypatch.setattr(MobilintQwen3ForCausalLM, "_resolve_npu_backend", lambda self: other_backend)
+    MobilintQwen3ForCausalLM(config, _internal_call=True)
+    assert routed == [model.npu_backend] and created == [None]
+
+
+def test_marks_follow_prefixes_and_board_rebuilds() -> None:
+    from transformers_mblt.models.qwen3.configuration_qwen3 import MobilintQwen3Config
+    from transformers_mblt.models.qwen3_eagle3.configuration_qwen3_eagle3 import MobilintQwen3Eagle3Config
+    from transformers_mblt.models.whisper.configuration_whisper import MobilintWhisperConfig
+
+    whisper = MobilintWhisperConfig.from_dict({}, decoder_max_batch_size=4)
+    assert getattr(whisper.decoder_npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+    assert not getattr(whisper.encoder_npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+    eagle3_from_file = MobilintQwen3Eagle3Config.from_dict({"base_max_batch_size": 1})
+    assert not getattr(eagle3_from_file.base_npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+    config = MobilintQwen3Config.from_dict({"mxq_path": "decoder.mxq"}, max_batch_size=32)
+    config.target_device = "regulus-rb-usb"  # rebuilds the backend after loading
+    assert config.max_batch_size == 32
+    assert getattr(config.npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
+
+
+def test_caches_that_disagree_on_num_batches_keep_the_requested_value(caplog: pytest.LogCaptureFixture) -> None:
+    backend = _FakeBackend(1, k=16)
+    real_create = backend.create
+
+    def _create_mixed() -> None:
+        real_create()
+        for mxq in backend.mxq_models:
+            mxq._infos = [SimpleNamespace(num_batches=16), SimpleNamespace(num_batches=1)]
+
+    backend.create = _create_mixed
+    with caplog.at_level(logging.WARNING, logger="transformers_mblt.utils.modeling_utils"):
+        create_npu_backend(backend)
+    assert backend.max_batch_size == 1
+    assert "report different num_batches [1, 16]" in caplog.text
+
+
+def test_alloc_error_with_another_signature_is_kept() -> None:
+    from transformers_mblt._npu import MobilintBackendAllocError
+
+    class _OtherAllocError(MobilintBackendAllocError):
+        def __init__(self) -> None:  # an mblt_npu release whose constructor differs
+            Exception.__init__(self, "BadAlloc")
+            self.max_batch_size = 1
+
+    backend = _FakeBackend(8, k=16)
+
+    def _bad_alloc() -> None:
+        raise _OtherAllocError()
+
+    backend.create = _bad_alloc
+    with pytest.raises(_OtherAllocError) as excinfo:
+        create_npu_backend(backend)
+    assert excinfo.value.max_batch_size == 8

@@ -47,6 +47,12 @@
 
 ### Changed
 
+- `max_batch_size` of an LLM MXQ (one with KV cache layers) now comes from the MXQ: the first model load reads the
+  compiled batch size `K` (cache `num_batches`) and uses it in place of the `config.json` value, logging a warning
+  when they differ. A value passed to `from_pretrained` (or `text_` / `base_`-prefixed, or TPS `--batch-size`) must be
+  at most `K` or a multiple of `K`; a non-batch MXQ (`K == 1`) raises `ValueError` for anything above `1` instead of
+  loading one model per row, whose batched decode returned wrong tokens because `qbruntime.BatchParam` needs a cache
+  compiled with a batch axis. MXQs without KV cache layers (vision encoders, embedders) keep the requested value.
 - `MobilintMixtureOfExpertsConfigMixin.max_batch_size` records the compiled batch capacity (`1` for a release of
   individual MXQs) instead of rejecting values above `1`; the runtime rejects a batch larger than the loaded
   release's capacity. `MobilintMixtureOfExpertsGenerationMixin._require_single_batch` is kept as an alias of

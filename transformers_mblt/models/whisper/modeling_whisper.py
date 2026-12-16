@@ -221,8 +221,8 @@ class MobilintWhisperDecoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
                 "Whisper decoder MXQ dispatch runs one blocking mxq_model.infer "
                 "per chunk on slot 0; multi-slot routing across N>1 is not "
                 "implemented for the cacheless chunked prefill path. Either "
-                "rerun with the aggregate decoder batch capped at K (drop "
-                "software-batching or set decoder_max_batch_size<=K) or compile "
+                "rerun with the aggregate decoder batch capped at K (drop the "
+                "explicit decoder_max_batch_size multiple of K) or compile "
                 "a batched (K>1) decoder MXQ so slot-0 hardware batching serves "
                 "the request."
             ),
@@ -696,8 +696,8 @@ class MobilintWhisperForConditionalGeneration(
         # against the real backend topology, not just the list-vs-single mxq_model
         # shape at the call site (get_cache_mxq_model returns slot 0 as a single
         # qbruntime.Model even when the backend launched N > 1 slots).
-        # TODO(beomsu): consider capping decoder max_batch_size to K at backend
-        # construction time so N>1 slots are never launched for beam decoders.
+        # The load caps decoder max_batch_size at K unless the caller passes a
+        # multiple of K (modeling_utils.create_npu_backend); only then is N > 1.
         decoder_n_slots = self._resolve_decoder_n_slots()
         expected_mxq_model = self.get_cache_mxq_model()
         if not hasattr(self, "_cache"):

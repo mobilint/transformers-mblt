@@ -247,10 +247,11 @@ def test_default_single_target_cores_returns_00_when_no_signals(monkeypatch):
 def test_default_single_target_cores_skips_00_on_config_batch_gt_1(monkeypatch):
     """(b) TODAY's bug: config.max_batch_size=16 without --batch-size must skip the "0:0" pin.
 
-    Under sw-batch a K=1 MXQ with config.max_batch_size=16 fans out to N=16
-    slots; pinning every slot to "0:0" collapses them onto one core and
-    triggers Model_NotAlive at launch. The pre-launch batch resolver must
-    detect this and return None so qbruntime uses every available core.
+    Before launch the config value is the only signal. An MXQ without KV cache
+    layers with max_batch_size=16 fans out to N=16 slots, and pinning every slot
+    to "0:0" collapses them onto one core and triggers Model_NotAlive at launch
+    (an LLM MXQ takes its compiled K on load instead). The pre-launch batch
+    resolver must return None so qbruntime uses every available core.
     """
     _stub_autoconfig(monkeypatch, _StubConfig(max_batch_size=16))
 

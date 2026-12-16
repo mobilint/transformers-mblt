@@ -792,13 +792,14 @@ def _resolve_effective_batch_size_pre_launch(
     :func:`_default_single_target_cores_for_args`, which decides target-cores
     defaults that feed into pipeline construction).
 
-    Under the sw-batch contract (AGENTS.md L171-L177) the aggregate
-    ``max_batch_size`` is ``N * K``: a ``K == 1`` release with
-    ``config.max_batch_size = 16`` still fans out to ``N = 16`` sw-batch
-    slots even when the CLI omits ``--batch-size``. Inspecting only
-    ``args.batch_size`` at pre-launch time loses that config-driven ``N`` and
-    was the root cause of the "``K == 1`` MXQ pinned to ``0:0`` on all
-    slots → Model_NotAlive" bug (PR review r3813611879).
+    The aggregate ``max_batch_size`` is ``N * K``. Before launch the release
+    config is the only signal when the CLI omits ``--batch-size``; it is a
+    hint, because the model load replaces an LLM MXQ's ``config.json`` value
+    with its compiled batch size ``K``, while an MXQ without KV cache layers
+    (a vision tower) still fans out to ``N = max_batch_size`` slots.
+    Inspecting only ``args.batch_size`` at pre-launch time loses that
+    config-driven ``N`` and was the root cause of the "``K == 1`` MXQ pinned
+    to ``0:0`` on all slots → Model_NotAlive" bug (PR review r3813611879).
 
     Resolution priority:
 
@@ -1185,8 +1186,9 @@ def _enforce_batched_mxq_core_mode_constraint(args: argparse.Namespace) -> None:
     the true value.
 
     Non-batch MXQ (effective batch axis ``== 1``) with ``--batch-size B > 1``
-    is a separate sw-batch feature and stays unrestricted — sw-batch across
-    ``N`` slots is orthogonal to the compiled MXQ core-mode constraint.
+    is not this guard's concern: a non-batch LLM MXQ refuses it at model load
+    (``modeling_utils.create_npu_backend``), and MXQs without KV cache layers
+    fan out across ``N`` slots regardless of the core mode.
     """
     model = getattr(args, "model", None)
     if not model:
@@ -1422,14 +1424,13 @@ def _resolve_effective_qwen3_vl_batch(
 ) -> int | None:
     """Return the effective aggregate batch capacity for the Qwen3-VL text backend.
 
-    Under the sw-batch contract (AGENTS.md L171-L177) the aggregate
-    ``max_batch_size`` is ``N * K``, where ``K`` is the compiled MXQ batch
-    axis and ``N`` is the launched slot count. When the caller omits
-    ``--batch-size``, ``N`` is chosen from the release config's
-    ``text_config.max_batch_size`` — a Batch16 release with a Hub-relative
-    ``K == 1`` override still fans out to ``N = 16`` sw-batch slots. The
-    Qwen3-VL post-launch guard must fire on this true aggregate, not just
-    the explicit CLI flag.
+    The aggregate ``max_batch_size`` is ``N * K``, where ``K`` is the compiled
+    MXQ batch axis and ``N`` is the launched slot count. When the caller omits
+    ``--batch-size``, the model load takes the text MXQ's ``K``, so a Batch16
+    release with a Hub-relative ``K == 1`` override loads with ``1``; a
+    caller ``--batch-size B > 1`` on that override is refused at load. The
+    Qwen3-VL post-launch guard reads this resolved aggregate, not just the
+    explicit CLI flag.
 
     Resolution priority:
 
@@ -1527,11 +1528,10 @@ def _default_single_target_cores_for_args(args: argparse.Namespace) -> Sequence[
 
     The batched-vs-not classification routes through
     :func:`_resolve_effective_batch_size_pre_launch` so the config-driven
-    aggregate is honored when the CLI omits ``--batch-size``. Under sw-batch,
-    a ``K == 1`` release with ``config.max_batch_size = 16`` still fans out
-    to ``N = 16`` slots; pinning every slot to ``"0:0"`` would collapse them
-    onto one core and trigger ``Model_NotAlive`` mid-launch (PR review
-    r3813611879).
+    aggregate is honored when the CLI omits ``--batch-size``. An MXQ without
+    KV cache layers still fans out to ``N = max_batch_size`` slots; pinning
+    every slot to ``"0:0"`` would collapse them onto one core and trigger
+    ``Model_NotAlive`` mid-launch (PR review r3813611879).
     """
     effective_batch = _resolve_effective_batch_size_pre_launch(
         args,
@@ -1942,14 +1942,10 @@ def _build_pipeline(
         # bare `--batch-size` onto `base_max_batch_size` to match the prefixed-sugar path when the
         # release is detected as EAGLE-3.
         if _is_vlm_task(task):
-            # Qwen3-VL batched sw-batch (``text_max_batch_size = B > 1`` on a non-batch text
-            # MXQ, ``K == 1``) enters ``MobilintQwen3VLTextModel._llm_forward_batch_deepstack``,
-            # which only supports the Batch16 3-input ``[inputs, rope, deepstack]`` MXQ signature.
-            # A static 2-input non-batch release raises ``ValueError`` mid-benchmark; a dynamic
-            # 3-input non-batch release passes the ``_uses_rope_input`` guard but the compiled
-            # ``[inputs, deepstack, rope]`` order does not match the batched helper's packed
-            # ``[rope, deepstack]`` extras, silently corrupting outputs. Reject early so the
-            # user does not pay the model-load cost before failing (or, worse, get wrong results).
+            # ``text_max_batch_size = B > 1`` on a non-batch text MXQ (``K == 1``) is refused when
+            # the model loads (``modeling_utils.create_npu_backend``): batched decoding needs a
+            # text MXQ compiled with a batch axis. Reject early so the user does not pay the
+            # model-load cost before failing.
             _reject_qwen3_vl_batched_non_batch_text_mxq(
                 model=model,
                 task=task,
@@ -5128,9 +5124,9 @@ def add_tps_parser(
                 "batch size for synthetic inputs; defaults to model max_batch_size when available. "
                 "max_batch_size is the aggregate capacity N*K, where K is the MXQ's compiled batch "
                 "axis and N = ceil(max_batch_size / K) Model slots are launched across the target "
-                "device set. Non-batch MXQ (K=1) uses sw-batch across N slots. EAGLE-3 releases "
-                "only support batch size 1. Qwen3-VL VLM batching requires a batched (Batch16) "
-                "text MXQ; non-batch text releases are rejected."
+                "device set. A non-batch LLM MXQ (K=1) accepts only 1; other values must be at most K "
+                "or a multiple of K. EAGLE-3 releases only support batch size 1. Qwen3-VL VLM batching "
+                "requires a batched (Batch16) text MXQ; non-batch text releases are rejected."
             ),
         )
         _add_device_tracking_args(p)

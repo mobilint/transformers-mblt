@@ -769,8 +769,8 @@ def _filter_text_targets_by_batch_mode(
     upstream/original targets that report ``config.max_batch_size == 1`` are still
     admitted under the ``batch`` filter so a mixed Mobilint-vs-GPU sweep can share
     one CLI. Outside ``--original-models`` the relaxation must not fire, otherwise
-    non-batch Mobilint MXQs (``K == 1``) would fan out into ``N == override_batch_size``
-    slots and exhaust device memory. In all cases ``override_batch_size`` becomes the
+    non-batch Mobilint MXQs (``K == 1``) would be loaded with ``override_batch_size``,
+    which the model load refuses for an LLM MXQ. In all cases ``override_batch_size`` becomes the
     effective input batch dim for admitted targets, and it is later gated to Mobilint
     targets when it is forwarded as a backend ``max_batch_size`` kwarg.
 
@@ -858,6 +858,22 @@ def _scale_range_arg(value: tuple[int, int, int], divisor: int) -> tuple[int, in
 def _scale_int_list(values: Sequence[int], divisor: int) -> list[int]:
     """Scale a sequence of positive integers down by a positive divisor."""
     return [_scale_positive_int(value, divisor) for value in values]
+
+
+def _loaded_batch_size(pipeline: Any, batch_size: int, *, override: int | None, batch_mode: str) -> int:
+    """Return the input batch dim for a loaded target.
+
+    ``--batch-size`` wins, and ``--non-batch`` targets keep ``batch_size``. Otherwise a Mobilint model's loaded
+    ``config.max_batch_size`` is used: an LLM MXQ replaces the ``config.json`` value used for target selection with its
+    compiled batch size on load. Targets without the attribute keep ``batch_size``.
+    """
+    if override is not None or batch_mode != _BATCH_MODE_BATCH:
+        return batch_size
+    value = getattr(getattr(getattr(pipeline, "model", None), "config", None), "max_batch_size", None)
+    try:
+        return max(1, int(value)) if value is not None else batch_size
+    except (TypeError, ValueError):
+        return batch_size
 
 
 def _build_pipeline(
@@ -2127,7 +2143,7 @@ def _run_sweep(args: argparse.Namespace) -> int:
                     mxq_path=mxq_path,
                     default_single_target_cores=_default_single_target_cores_for_batch_mode(batch_mode),
                     dev_no=getattr(args, "dev_no", None),
-                    max_batch_size=batch_size,
+                    max_batch_size=batch_size if args.batch_size is not None else None,
                 )
             except _NPU_ALLOC_ERROR_TYPE as e:
                 _handle_npu_alloc_error(
@@ -2179,6 +2195,7 @@ def _run_sweep(args: argparse.Namespace) -> int:
                     _print_exception("Skipping (failed to load model)", e, debug_errors=args.debug_errors)
                 continue
 
+            batch_size = _loaded_batch_size(pipeline, batch_size, override=args.batch_size, batch_mode=batch_mode)
             measurer = TPSMeasurer(pipeline)
             tracker_prefill, tracker_decode = _build_phase_trackers(target_args, pipeline)
             _print_device_status(target_args, tracker_prefill)
@@ -2881,7 +2898,7 @@ def _run_measure(args: argparse.Namespace) -> int:
                     mxq_path=mxq_path,
                     default_single_target_cores=_default_single_target_cores_for_batch_mode(batch_mode),
                     dev_no=getattr(args, "dev_no", None),
-                    max_batch_size=batch_size,
+                    max_batch_size=batch_size if args.batch_size is not None else None,
                 )
             except _NPU_ALLOC_ERROR_TYPE as e:
                 _handle_npu_alloc_error(
@@ -2924,6 +2941,7 @@ def _run_measure(args: argparse.Namespace) -> int:
                     )
                     continue
                 raise
+            batch_size = _loaded_batch_size(pipeline, batch_size, override=args.batch_size, batch_mode=batch_mode)
             measurer = TPSMeasurer(pipeline)
             resolved_npu_prefill_chunk_size = None if target_disable_npu_specific_args else args.npu_prefill_chunk_size
             for i in tqdm(range(args.warmup), desc=f"{label} warmup", leave=False):

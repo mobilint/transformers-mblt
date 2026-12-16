@@ -13,10 +13,11 @@ import torch
 import torch.nn as nn
 from transformers.modeling_utils import PreTrainedModel
 
-from .._npu import MobilintNPUBackend
+from .._npu import MobilintBackendAllocError, MobilintNPUBackend
 from ..utils.cache_utils import MobilintCache, MobilintMixtureOfExpertsCache
 from .base_utils import PretrainedOnlyMixin
 from .configuration_utils import (
+    EXPLICIT_MAX_BATCH_SIZE_ATTR,
     MobilintConfigMixin,
     MobilintEncoderDecoderConfigMixin,
     MobilintMixtureOfExpertsConfigMixin,
@@ -40,6 +41,106 @@ _TENSOR_SELECTOR_INT_DTYPES = (
     torch.int64,
     torch.uint8,
 )
+
+
+def _cache_num_batches(mxq_model: Any) -> Optional[set[int]]:
+    """The distinct ``num_batches`` of ``mxq_model``'s caches (empty without caches), or ``None`` when unknown."""
+    try:
+        infos = mxq_model.get_cache_infos()
+    except AttributeError:
+        return None
+    return {max(1, int(getattr(info, "num_batches", 1) or 1)) for info in infos}
+
+
+def create_npu_backend(backend: MobilintNPUBackend) -> None:
+    """Create ``backend``'s slots with ``max_batch_size`` resolved against the MXQ's compiled batch size ``K``.
+
+    Applies to MXQs with KV cache layers (LLM decoders), where ``K`` is the cache ``num_batches``:
+
+    - ``max_batch_size`` not passed by the caller: the ``config.json`` value is replaced by ``K``.
+    - Passed: it must be at most ``K`` or a multiple of ``K`` (``N = max_batch_size / K`` slots), and ``1`` when
+      ``K == 1``. A non-batch MXQ cannot serve batched decoding, because ``qbruntime.BatchParam`` needs a cache
+      compiled with a batch axis.
+
+    MXQs without KV cache layers (vision towers, encoders) keep the requested value, which sets the number of slots,
+    and so does an MXQ whose caches disagree on ``num_batches`` (with a warning) or whose runtime is too old to report
+    its caches. The MXQ is read once, here: slot 0 is loaded
+    first to read ``K``, and the slots are loaded again (slot 0 included) only when the resolved value needs more than
+    one. Later ``dispose`` / ``create`` cycles reuse the resolved value.
+
+    Raises:
+        ValueError: If an explicit ``max_batch_size`` does not fit the MXQ's batch size.
+    """
+    explicit = bool(getattr(backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False))
+    requested = max(1, int(backend.max_batch_size))
+    backend.max_batch_size = 1
+    try:
+        backend.create()
+    except MobilintBackendAllocError as exc:
+        # Built while slot 0 loaded alone; report the batch size the caller asked for.
+        try:
+            rebuilt = MobilintBackendAllocError(
+                phase=exc.phase,
+                slot=exc.slot,
+                dev=exc.dev,
+                succeeded_so_far=exc.succeeded_so_far,
+                n_total=exc.n_total,
+                max_batch_size=requested,
+                k_per_model=exc.k_per_model,
+                original=exc.original,
+            )
+        except (AttributeError, TypeError):  # Another mblt_npu signature: keep its error.
+            exc.max_batch_size = requested
+            raise exc
+        raise rebuilt from exc.original
+    finally:
+        backend.max_batch_size = requested
+    mxq_models = getattr(backend, "mxq_models", None)
+    if not mxq_models:
+        return  # Nothing was loaded (a test stub); keep the requested value.
+
+    try:
+        k = max(1, int(getattr(backend, "k_per_model", 1) or 1))
+        resolved = requested
+        num_batches = _cache_num_batches(mxq_models[0])
+        if num_batches is not None and len(num_batches) > 1:
+            logger.warning(
+                "[Mobilint] the caches of %r report different num_batches %s; keeping max_batch_size=%d.",
+                backend.mxq_path,
+                sorted(num_batches),
+                requested,
+            )
+        elif num_batches:
+            if not explicit:
+                if requested != k:
+                    logger.warning(
+                        "[Mobilint] configured max_batch_size=%d does not match the compiled batch size %d of %r; "
+                        "using %d.%s",
+                        requested,
+                        k,
+                        backend.mxq_path,
+                        k,
+                        f" Pass a multiple of {k} to from_pretrained to load several copies of the MXQ."
+                        if k > 1
+                        else "",
+                    )
+                resolved = k
+            elif (k == 1 and requested > 1) or (requested > k and requested % k):
+                allowed = "1" if k == 1 else f"at most {k} or a multiple of {k}"
+                hint = ""
+                if k == 1:
+                    hint = " Batched decoding needs an MXQ compiled with a batch axis (a Batch16 release)."
+                raise ValueError(
+                    f"max_batch_size={requested} does not fit {backend.mxq_path!r}, "
+                    f"whose compiled batch size is {k}; use {allowed}.{hint}"
+                )
+        backend.max_batch_size = resolved
+        if math.ceil(resolved / k) > len(mxq_models):
+            backend.dispose()
+            backend.create()
+    except BaseException:
+        backend.dispose()
+        raise
 
 
 class _BatchChunkAssembly(NamedTuple):
@@ -102,7 +203,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         # on the next :attr:`_spec` read (triggered by :meth:`create`). This
         # deferred finalize eliminates the setter-order dependency that the
         # older eager-renormalize path exposed.
-        self.npu_backend.create()
+        if isinstance(self.npu_backend, MobilintNPUBackend):
+            create_npu_backend(self.npu_backend)
+        else:
+            self.npu_backend.create()
         if not no_launch:
             self.launch()
 
@@ -1788,8 +1892,8 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         # Cross-attention conditioned decoders (BLIP text head, and any future
         # encoder-decoder backend that inherits this default) always dispatch
         # a single ``mxq_model.infer`` on slot 0. Growing the backend to
-        # ``N>1`` slots via ``max_batch_size>K`` (e.g. CLI ``--batch-size B``
-        # on a K=1 text MXQ) would therefore leave slots ``1..N-1`` idle
+        # ``N>1`` slots via an explicit multiple of K (e.g. CLI ``--batch-size 2K``)
+        # would therefore leave slots ``1..N-1`` idle
         # while slot 0 receives a batch-shaped input it cannot serve. Route
         # the guard through :meth:`MultiSlotDispatcher.assert_single_slot` so
         # the invariant lives in one place — mirroring the ``MobilintBeamCache``

@@ -248,6 +248,20 @@ def _vlm_warmup_llm_kwargs() -> dict[str, Any]:
     }
 
 
+def _loaded_text_batch_size(pipeline: Any, batch_size: int) -> int:
+    """Return the input batch dim for a loaded target: the loaded text ``max_batch_size``, else ``batch_size``.
+
+    A text LLM MXQ replaces the ``config.json`` value used for target selection with its compiled batch size on load.
+    """
+    config = getattr(getattr(pipeline, "model", None), "config", None)
+    text_config = getattr(config, "text_config", None)
+    value = getattr(text_config if text_config is not None else config, "max_batch_size", None)
+    try:
+        return max(1, int(value)) if value is not None else batch_size
+    except (TypeError, ValueError):
+        return batch_size
+
+
 def _build_pipeline(
     args: argparse.Namespace,
     model_id: str,
@@ -1801,7 +1815,7 @@ def _run_sweep(args: argparse.Namespace) -> int:
                 config_text_core_mode=config_core_mode,
                 batch_mode=batch_mode,
             )
-            target_args.batch_size = batch_size
+            target_args.batch_size = _loaded_text_batch_size(pipeline, batch_size)
             target_args.batch_mode = batch_mode
             target_args.prefill_range = prefill_range
             target_args.cache_lengths = cache_lengths
@@ -2198,6 +2212,8 @@ def _run_measure(args: argparse.Namespace) -> int:
                 config_text_core_mode=config_core_mode,
                 batch_mode=batch_mode,
             )
+            batch_size = _loaded_text_batch_size(pipeline, batch_size)
+            target_args.batch_size = batch_size
             measurer = VLMTPSMeasurer(pipeline)
             tracker = _build_device_tracker(target_args, pipeline)
             _print_device_status(target_args, tracker)

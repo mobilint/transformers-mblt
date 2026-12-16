@@ -1,9 +1,12 @@
 """Regression tests for the multi-Model sw-batch dispatch path.
 
-``MobilintNPUBackend`` can host ``N`` :class:`qbruntime.Model` slots so that a
-non-batch-compiled MXQ (``K == 1``) still services a logical ``B > 1`` batch by
-routing each row to its own slot. These tests verify the routing decisions
-inside :meth:`MobilintModelMixin._llm_forward_batch` without booting an NPU:
+``MobilintNPUBackend`` can host ``N`` :class:`qbruntime.Model` slots and route each
+batch row to its owning slot (multi-slot routing for ``N > 1``). Most cases here use
+``K == 1`` fakes to keep the routing visible. These tests verify the routing decisions
+inside :meth:`MobilintModelMixin._llm_forward_batch` without booting an NPU.
+They build the backends directly: a real model load refuses ``max_batch_size > 1``
+on a non-batch LLM MXQ (``modeling_utils.create_npu_backend``), so ``N > 1`` reaches
+this path only through an explicit multiple of a batched ``K``.
 
 * When the backend exposes ``N == 2`` Models and the cache is a
   ``MobilintCache([m0, m1], per_model_batch=1)`` (aggregate ``batch_size == 2``),

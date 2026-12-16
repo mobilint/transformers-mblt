@@ -184,6 +184,19 @@ def _split_npu_backend_kwargs(
     return sub
 
 
+# Set on a backend whose ``max_batch_size`` the caller passed as a ``from_pretrained`` / ``from_dict`` keyword (bare
+# or ``text_`` / ``base_`` / ... prefixed). Without it, the first model load replaces the ``config.json`` value with
+# the MXQ's compiled batch size; see ``modeling_utils.create_npu_backend``. A value inside a nested sub-config dict
+# (``text_config={"max_batch_size": ...}``) is not marked.
+EXPLICIT_MAX_BATCH_SIZE_ATTR = "_mblt_explicit_max_batch_size"
+
+
+def mark_explicit_max_batch_size(backend: Optional[MobilintNPUBackend]) -> None:
+    """Record that ``backend.max_batch_size`` was requested by the caller rather than read from ``config.json``."""
+    if backend is not None:
+        setattr(backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, True)
+
+
 def _apply_npu_backend_kwargs(
     config: PretrainedConfig,
     sub_kwargs: dict[str, Any],
@@ -230,6 +243,11 @@ def _apply_npu_backend_kwargs(
             _apply(field, remaining.pop(field))
     for field, value in remaining.items():
         _apply(field, value)
+    if "max_batch_size" in sub_kwargs:
+        # Marked after every field landed, so a ``target_device`` rebuild above cannot drop it.
+        mark_explicit_max_batch_size(
+            resolve_backend(config) if resolve_backend is not None else getattr(config, f"{prefix}npu_backend", None)
+        )
 
 
 def _serialized_target_cores(backend: MobilintNPUBackend) -> list[str]:
@@ -337,6 +355,8 @@ def _rebuild_backend_for_target_device(
         target_clusters=source_pending.raw_clusters,
     )
     fresh._finalized = None
+    if getattr(backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False):
+        mark_explicit_max_batch_size(fresh)
     return fresh
 
 
@@ -921,6 +941,12 @@ class MobilintVisionTextConfigMixin(PretrainedConfig):
         config, unused_kwargs = super().from_dict(config_dict, return_unused_kwargs=True, **kwargs)  # type: ignore
 
         config._apply_sub_backend_kwargs(text_sub_kwargs, vision_sub_kwargs)
+        for sub_kwargs, sub_config in (
+            (text_sub_kwargs, config.text_config),
+            (vision_sub_kwargs, config.vision_config),
+        ):
+            if "max_batch_size" in sub_kwargs:
+                mark_explicit_max_batch_size(getattr(sub_config, "npu_backend", None))
 
         for sub_config in (config.text_config, config.vision_config):
             sub_config.name_or_path = config.name_or_path
