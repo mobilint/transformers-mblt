@@ -77,6 +77,10 @@ Ownership boundary:
   `transformers-mblt` skill. Preserve them.
 - Every board setter (`target_device` and its `encoder_`, `decoder_`, `base_`, `draft_`, `fc_`
   variants) must route through `_rebuild_backend_for_target_device`.
+- Single-input NPU calls in model code go through `self.get_mxq_model().infer(...)` or `mxq_forward()`,
+  never `npu_backend.mxq_models[0]` / `npu_backend.mxq_model`, so `use_mxq_model()` can move them to
+  another card. `tests/test_use_mxq_model.py` enforces this; a call that must stay on the first model
+  is listed there with its reason. Batched text paths keep routing rows through the cache slots.
 
 ## Model Registration and Hub Proxy Contract
 
