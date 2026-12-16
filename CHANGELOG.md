@@ -4,6 +4,10 @@
 
 ### Added
 
+- Gemma 4 language model (`mobilint-gemma4_text`): `MobilintGemma4ForCausalLM` runs text generation on the language
+  MXQ (qbcompiler `--part language`) of models such as `google/gemma-4-E2B-it`. The token embeddings and the
+  per-layer embeddings are looked up on the host, in the layer-major or the flat (`--ple-layout stock`) layout the MXQ
+  declares, and the final logit soft-capping is applied on the host. Image and audio inputs are not supported yet.
 - `use_mxq_model(index)` on every Mobilint model: inside the block, `get_mxq_model()` returns
   `npu_backend.mxq_models[index]` on the calling thread only. A caller holding one model per card (a `dev_no` list)
   can run concurrent single-input calls, such as Qwen3-VL image encoding, on different cards.

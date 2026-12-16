@@ -27,6 +27,7 @@ _ARCHITECTURES: tuple[str, ...] = (
     "qwen2_vl",
     "qwen3_vl",
     "qwen3_5",
+    "gemma4",
     "sarashina2_vision",
     "whisper",
     "qwen3_asr",

@@ -21,6 +21,8 @@ def test_register_is_idempotent_and_covers_every_importable_architecture() -> No
         expected.discard("qwen3_vl")
     if importlib.util.find_spec("transformers.models.qwen3_5") is None:
         expected.discard("qwen3_5")
+    if importlib.util.find_spec("transformers.models.gemma4") is None:
+        expected.discard("gemma4")
     assert expected <= set(first)
 
 
@@ -67,6 +69,22 @@ def test_register_exposes_qwen3_5_to_auto_classes() -> None:
     from transformers.models.auto.processing_auto import PROCESSOR_MAPPING
 
     assert PROCESSOR_MAPPING[MobilintQwen3_5Config] is MobilintQwen3_5Processor
+
+
+@pytest.mark.skipif(
+    importlib.util.find_spec("transformers.models.gemma4") is None, reason="Installed transformers has no Gemma 4"
+)
+def test_register_exposes_gemma4_to_auto_classes() -> None:
+    from transformers import AutoModel, AutoModelForCausalLM
+    from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+    assert "gemma4" in transformers_mblt.register()
+    assert "mobilint-gemma4_text" in CONFIG_MAPPING
+
+    from transformers_mblt.models.gemma4 import MobilintGemma4ForCausalLM, MobilintGemma4TextConfig
+
+    assert AutoModel._model_mapping[MobilintGemma4TextConfig] is MobilintGemma4ForCausalLM
+    assert AutoModelForCausalLM._model_mapping[MobilintGemma4TextConfig] is MobilintGemma4ForCausalLM
 
 
 def test_register_exposes_lfm2_audio_to_auto_models() -> None:
