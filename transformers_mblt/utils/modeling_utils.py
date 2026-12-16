@@ -49,7 +49,13 @@ def _cache_num_batches(mxq_model: Any) -> Optional[set[int]]:
         infos = mxq_model.get_cache_infos()
     except AttributeError:
         return None
-    return {max(1, int(getattr(info, "num_batches", 1) or 1)) for info in infos}
+    counts = set()
+    for info in infos:
+        try:
+            counts.add(max(1, int(getattr(info, "num_batches", 1) or 1)))
+        except (TypeError, ValueError):
+            counts.add(1)  # As mblt_npu's K probe does.
+    return counts
 
 
 def create_npu_backend(backend: MobilintNPUBackend) -> None:
@@ -64,9 +70,9 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
 
     MXQs without KV cache layers (vision towers, encoders) keep the requested value, which sets the number of slots,
     and so does an MXQ whose caches disagree on ``num_batches`` (with a warning) or whose runtime is too old to report
-    its caches. The MXQ is read once, here: slot 0 is loaded
-    first to read ``K``, and the slots are loaded again (slot 0 included) only when the resolved value needs more than
-    one. Later ``dispose`` / ``create`` cycles reuse the resolved value.
+    its caches. The MXQ is read once, here: slot 0 is loaded first to read ``K``, and the slots are loaded again
+    (slot 0 included) only when the resolved value needs more than one. Later ``dispose`` / ``create`` cycles reuse
+    the resolved value.
 
     Raises:
         ValueError: If an explicit ``max_batch_size`` does not fit the MXQ's batch size.
