@@ -84,21 +84,16 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
         backend.create()
     except MobilintBackendAllocError as exc:
         # Built while slot 0 loaded alone; report the batch size the caller asked for.
-        try:
-            rebuilt = MobilintBackendAllocError(
-                phase=exc.phase,
-                slot=exc.slot,
-                dev=exc.dev,
-                succeeded_so_far=exc.succeeded_so_far,
-                n_total=exc.n_total,
-                max_batch_size=requested,
-                k_per_model=exc.k_per_model,
-                original=exc.original,
-            )
-        except (AttributeError, TypeError):  # Another mblt_npu signature: keep its error.
-            exc.max_batch_size = requested
-            raise exc
-        raise rebuilt from exc.original
+        raise MobilintBackendAllocError(
+            phase=exc.phase,
+            slot=exc.slot,
+            dev=exc.dev,
+            succeeded_so_far=exc.succeeded_so_far,
+            n_total=exc.n_total,
+            max_batch_size=requested,
+            k_per_model=exc.k_per_model,
+            original=exc.original,
+        ) from exc
     finally:
         backend.max_batch_size = requested
     mxq_models = getattr(backend, "mxq_models", None)

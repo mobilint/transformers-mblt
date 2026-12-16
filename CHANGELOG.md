@@ -53,6 +53,8 @@
   at most `K` or a multiple of `K`; a non-batch MXQ (`K == 1`) raises `ValueError` for anything above `1` instead of
   loading one model per row, whose batched decode returned wrong tokens because `qbruntime.BatchParam` needs a cache
   compiled with a batch axis. MXQs without KV cache layers (vision encoders, embedders) keep the requested value.
+  Only a keyword argument counts as passed; a value set on a config object or saved by `save_pretrained` is replaced by
+  `K`. Loading more than one copy now loads (and logs) the MXQ once more at startup, after a one-copy load reads `K`.
 - `MobilintMixtureOfExpertsConfigMixin.max_batch_size` records the compiled batch capacity (`1` for a release of
   individual MXQs) instead of rejecting values above `1`; the runtime rejects a batch larger than the loaded
   release's capacity. `MobilintMixtureOfExpertsGenerationMixin._require_single_batch` is kept as an alias of

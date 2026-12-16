@@ -1177,7 +1177,7 @@ def _enforce_batched_mxq_core_mode_constraint(args: argparse.Namespace) -> None:
     :func:`_verify_batched_mxq_core_mode_post_launch`. Under the sw-batch
     contract ``config.max_batch_size`` is the aggregate ``N * K`` capacity,
     so a pre-launch classification based on that alone would misclassify a
-    ``K == 1`` release with ``N > 1`` sw-batch as batched and reject
+    ``K == 1`` release whose config value is above 1 as batched and reject
     ``global4`` unnecessarily, while a ``K > 1`` release with a batch-1
     config would slip through the pre-launch check entirely.
     :meth:`MobilintNPUBackend._probe_k_per_model` reads the authoritative K
@@ -1942,10 +1942,12 @@ def _build_pipeline(
         # bare `--batch-size` onto `base_max_batch_size` to match the prefixed-sugar path when the
         # release is detected as EAGLE-3.
         if _is_vlm_task(task):
-            # ``text_max_batch_size = B > 1`` on a non-batch text MXQ (``K == 1``) is refused when
-            # the model loads (``modeling_utils.create_npu_backend``): batched decoding needs a
-            # text MXQ compiled with a batch axis. Reject early so the user does not pay the
-            # model-load cost before failing.
+            # ``text_max_batch_size = B > 1`` on a non-batch text MXQ (``K == 1``) cannot run: the
+            # batched ``_llm_forward_batch_deepstack`` path needs the Batch16 MXQ signature, and
+            # the model load itself refuses it (``modeling_utils.create_npu_backend``). Reject here
+            # when a local ``--text-mxq-path`` shows ``K == 1`` so the user does not pay the load
+            # cost; the post-launch verifier covers loads that keep the requested value (a
+            # runtime without ``get_cache_infos`` or caches that disagree on ``num_batches``).
             _reject_qwen3_vl_batched_non_batch_text_mxq(
                 model=model,
                 task=task,

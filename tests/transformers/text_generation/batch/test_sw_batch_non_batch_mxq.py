@@ -5,8 +5,9 @@ batch row to its owning slot (multi-slot routing for ``N > 1``). Most cases here
 ``K == 1`` fakes to keep the routing visible. These tests verify the routing decisions
 inside :meth:`MobilintModelMixin._llm_forward_batch` without booting an NPU.
 They build the backends directly: a real model load refuses ``max_batch_size > 1``
-on a non-batch LLM MXQ (``modeling_utils.create_npu_backend``), so ``N > 1`` reaches
-this path only through an explicit multiple of a batched ``K``.
+on a non-batch LLM MXQ (``modeling_utils.create_npu_backend``). ``N > 1`` reaches
+this path through an explicit multiple of a batched ``K``, an MXQ without KV caches,
+a runtime without ``get_cache_infos``, or caches that disagree on ``num_batches``.
 
 * When the backend exposes ``N == 2`` Models and the cache is a
   ``MobilintCache([m0, m1], per_model_batch=1)`` (aggregate ``batch_size == 2``),

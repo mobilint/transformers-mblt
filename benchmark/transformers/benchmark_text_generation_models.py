@@ -866,14 +866,21 @@ def _loaded_batch_size(pipeline: Any, batch_size: int, *, override: int | None, 
     ``--batch-size`` wins, and ``--non-batch`` targets keep ``batch_size``. Otherwise a Mobilint model's loaded
     ``config.max_batch_size`` is used: an LLM MXQ replaces the ``config.json`` value used for target selection with its
     compiled batch size on load. Targets without the attribute keep ``batch_size``.
+
+    Raises:
+        ValueError: If a ``--batch`` target loads with ``max_batch_size == 1``; the caller skips it.
     """
     if override is not None or batch_mode != _BATCH_MODE_BATCH:
         return batch_size
     value = getattr(getattr(getattr(pipeline, "model", None), "config", None), "max_batch_size", None)
     try:
-        return max(1, int(value)) if value is not None else batch_size
+        loaded = max(1, int(value)) if value is not None else batch_size
     except (TypeError, ValueError):
         return batch_size
+    if loaded == 1:
+        # Target selection reads config.json; the loaded model shows the MXQ has no batch axis.
+        raise ValueError("not a batch target: its MXQ loads with max_batch_size=1 (config.json says otherwise)")
+    return loaded
 
 
 def _build_pipeline(

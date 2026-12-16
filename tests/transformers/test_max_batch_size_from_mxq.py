@@ -254,20 +254,63 @@ def test_caches_that_disagree_on_num_batches_keep_the_requested_value(caplog: py
     assert "report different num_batches [1, 16]" in caplog.text
 
 
-def test_alloc_error_with_another_signature_is_kept() -> None:
-    from transformers_mblt._npu import MobilintBackendAllocError
+def _marked(backend) -> bool:
+    return bool(getattr(backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False))
 
-    class _OtherAllocError(MobilintBackendAllocError):
-        def __init__(self) -> None:  # an mblt_npu release whose constructor differs
-            Exception.__init__(self, "BadAlloc")
-            self.max_batch_size = 1
 
-    backend = _FakeBackend(8, k=16)
+def test_composite_configs_mark_only_the_backend_the_caller_sized() -> None:
+    from transformers_mblt.models.lfm2_audio.configuration_lfm2_audio import MobilintLfm2AudioConfig
+    from transformers_mblt.models.qwen3_5_dflash.configuration_qwen3_5_dflash import MobilintQwen3_5DFlashConfig
+    from transformers_mblt.models.qwen3_asr.configuration_qwen3_asr import MobilintQwen3ASRConfig
 
-    def _bad_alloc() -> None:
-        raise _OtherAllocError()
+    asr = MobilintQwen3ASRConfig.from_dict({}, decoder_max_batch_size=4)
+    assert _marked(asr.thinker_config.text_config.npu_backend)
+    assert not _marked(asr.thinker_config.audio_config.npu_backend)
 
-    backend.create = _bad_alloc
-    with pytest.raises(_OtherAllocError) as excinfo:
-        create_npu_backend(backend)
-    assert excinfo.value.max_batch_size == 8
+    lfm2 = MobilintLfm2AudioConfig.from_dict({}, depthformer_max_batch_size=4)
+    assert _marked(lfm2.depthformer_config.npu_backend)
+    assert not _marked(lfm2.backbone_config.npu_backend)
+
+    dflash = MobilintQwen3_5DFlashConfig.from_dict({}, base_max_batch_size=1)
+    assert _marked(dflash.base_npu_backend) and not _marked(dflash.draft_npu_backend)
+
+
+def _benchmark_helpers():
+    import sys
+    from pathlib import Path
+
+    benchmark_dir = str(Path(__file__).resolve().parents[2] / "benchmark" / "transformers")
+    if benchmark_dir not in sys.path:
+        sys.path.insert(0, benchmark_dir)  # the VLM script imports its sibling chart_utils
+    from benchmark.transformers.benchmark_image_text_to_text_models import _loaded_text_batch_size
+    from benchmark.transformers.benchmark_text_generation_models import _BATCH_MODE_BATCH, _loaded_batch_size
+
+    return _loaded_batch_size, _loaded_text_batch_size, _BATCH_MODE_BATCH
+
+
+def _pipelines(loaded: int) -> tuple[SimpleNamespace, SimpleNamespace]:
+    text = SimpleNamespace(model=SimpleNamespace(config=SimpleNamespace(max_batch_size=loaded)))
+    vlm_config = SimpleNamespace(text_config=SimpleNamespace(max_batch_size=loaded))
+    return text, SimpleNamespace(model=SimpleNamespace(config=vlm_config))
+
+
+@pytest.mark.parametrize(
+    ("override", "batch_mode", "loaded", "expected"),
+    [(None, "batch", 16, 16), (None, "batch", 4, 4), (4, "batch", 16, 8), (None, "non_batch", 16, 8)],
+)
+def test_benchmarks_take_the_loaded_batch_size(override, batch_mode, loaded, expected) -> None:
+    loaded_batch_size, loaded_text_batch_size, batch_mode_batch = _benchmark_helpers()
+    text_pipeline, vlm_pipeline = _pipelines(loaded)
+    mode = batch_mode_batch if batch_mode == "batch" else "non_batch"
+    assert loaded_batch_size(text_pipeline, 8, override=override, batch_mode=mode) == expected
+    if override is None:
+        assert loaded_text_batch_size(vlm_pipeline, 8, batch_mode=batch_mode) == expected
+
+
+def test_benchmarks_skip_a_batch_target_without_a_batch_axis() -> None:
+    loaded_batch_size, loaded_text_batch_size, batch_mode_batch = _benchmark_helpers()
+    text_pipeline, vlm_pipeline = _pipelines(1)
+    with pytest.raises(ValueError, match="not a batch target"):
+        loaded_batch_size(text_pipeline, 16, override=None, batch_mode=batch_mode_batch)
+    with pytest.raises(ValueError, match="not a batch target"):
+        loaded_text_batch_size(vlm_pipeline, 16, batch_mode="batch")

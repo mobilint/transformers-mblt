@@ -253,6 +253,9 @@ def _loaded_text_batch_size(pipeline: Any, batch_size: int, *, batch_mode: str |
 
     A text LLM MXQ replaces the ``config.json`` value used for target selection with its compiled batch size on load.
     Targets outside ``--batch`` keep ``batch_size``.
+
+    Raises:
+        ValueError: If a ``--batch`` target loads with ``max_batch_size == 1``; the caller skips it.
     """
     if batch_mode != "batch":
         return batch_size
@@ -260,9 +263,13 @@ def _loaded_text_batch_size(pipeline: Any, batch_size: int, *, batch_mode: str |
     text_config = getattr(config, "text_config", None)
     value = getattr(text_config if text_config is not None else config, "max_batch_size", None)
     try:
-        return max(1, int(value)) if value is not None else batch_size
+        loaded = max(1, int(value)) if value is not None else batch_size
     except (TypeError, ValueError):
         return batch_size
+    if loaded == 1:
+        # Target selection reads config.json; the loaded model shows the text MXQ has no batch axis.
+        raise ValueError("not a batch target: its text MXQ loads with max_batch_size=1 (config.json says otherwise)")
+    return loaded
 
 
 def _build_pipeline(
