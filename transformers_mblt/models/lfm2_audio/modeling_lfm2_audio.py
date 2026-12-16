@@ -226,6 +226,7 @@ class MobilintLfm2AudioBackbone(MobilintModelMixin, MobilintLfm2AudioPreTrainedM
     config: MobilintLfm2AudioBackboneConfig
     config_class = MobilintLfm2AudioBackboneConfig
     input_modalities = ("text",)
+    _single_slot = True  # runs one sequence at a time
 
     def __init__(self, config: MobilintLfm2AudioBackboneConfig, *args: Any, **kwargs: Any) -> None:
         super().__init__(config, *args, **kwargs)

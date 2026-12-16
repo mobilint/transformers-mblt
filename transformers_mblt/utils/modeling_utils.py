@@ -57,7 +57,9 @@ def _cache_num_batches(mxq_model: Any) -> set[int]:
     return counts
 
 
-def create_npu_backend(backend: MobilintNPUBackend, *, single_slot: bool = False) -> None:
+def create_npu_backend(
+    backend: MobilintNPUBackend, *, single_slot: bool = False, non_batch_copies: bool = False
+) -> None:
     """Create ``backend``'s slots with ``max_batch_size`` resolved against the MXQ's compiled batch size ``K``.
 
     Applies to MXQs with KV cache layers (LLM decoders), where ``K`` is the cache ``num_batches``:
@@ -72,7 +74,9 @@ def create_npu_backend(backend: MobilintNPUBackend, *, single_slot: bool = False
     more than one. Later ``dispose`` / ``create`` cycles reuse the resolved value.
 
     ``single_slot`` marks a model that runs on one MXQ only (beam-search caches, cross-attention decoders); a value
-    that needs more than one copy is refused before the copies load.
+    that needs more than one copy is refused before the copies load. ``non_batch_copies`` marks a model whose batched
+    forward runs through the shared dispatcher, which runs each row of a non-batch (``K == 1``) MXQ copy as a single
+    sequence; other models refuse ``max_batch_size > 1`` on such an MXQ.
 
     Raises:
         ValueError: If an explicit ``max_batch_size`` does not fit the MXQ's batch size, or needs several copies of a
@@ -132,6 +136,11 @@ def create_npu_backend(backend: MobilintNPUBackend, *, single_slot: bool = False
                     f"max_batch_size={requested} does not fit {backend.mxq_path!r}, "
                     f"whose compiled batch size is {k}; use at most {k} or a multiple of {k}."
                 )
+            elif k == 1 and requested > 1 and not non_batch_copies:
+                raise ValueError(
+                    f"max_batch_size={requested} needs an MXQ compiled with a batch axis for this model; "
+                    f"{backend.mxq_path!r} has none. Use 1, or a Batch16 release."
+                )
         if single_slot and resolved > k:
             raise ValueError(
                 f"max_batch_size={resolved} needs {math.ceil(resolved / k)} copies of {backend.mxq_path!r}, but this "
@@ -178,6 +187,9 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     # Set by models that run on one MXQ only (beam-search caches, cross-attention decoders), so the load refuses a
     # ``max_batch_size`` that needs several copies of it; see ``create_npu_backend``.
     _single_slot: bool = False
+    # Set by decoders whose batched forward is the shared ``llm_forward`` / dispatcher path, which can run each row on
+    # its own copy of a non-batch MXQ. Others need a batch-compiled MXQ for ``max_batch_size > 1``.
+    _non_batch_copies: bool = False
 
     def __init__(self, config: Union[MobilintConfigMixin, MobilintEncoderDecoderConfigMixin], *args, **kwargs):
         no_launch = kwargs.pop("no_launch", False)
@@ -211,7 +223,9 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         # deferred finalize eliminates the setter-order dependency that the
         # older eager-renormalize path exposed.
         if isinstance(self.npu_backend, MobilintNPUBackend):
-            create_npu_backend(self.npu_backend, single_slot=self._single_slot)
+            create_npu_backend(
+                self.npu_backend, single_slot=self._single_slot, non_batch_copies=self._non_batch_copies
+            )
         else:
             self.npu_backend.create()
         if not no_launch:

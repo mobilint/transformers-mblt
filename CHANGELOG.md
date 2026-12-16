@@ -70,8 +70,10 @@
 - A non-batch LLM MXQ (`K == 1`) loaded with `max_batch_size=N` now decodes correctly: each of the `N` copies runs its
   sequence as a single `infer(..., cache_size)` call. The multi-slot dispatcher used to pass `qbruntime.BatchParam`,
   whose `cache_size` such an MXQ ignores, so every decode step restarted the sequence. `create_npu_backend` therefore
-  accepts any `max_batch_size` for a `K == 1` MXQ (every value is a multiple of `K`), except for decoders that run on
-  one MXQ (Whisper, Qwen3-ASR, BLIP text), which refuse a value above `K` at load.
+  accepts `max_batch_size=N` on a `K == 1` MXQ for the plain LLMs whose batched forward runs through that dispatcher
+  (Llama, Qwen2, Qwen3, EXAONE, EXAONE 4.0, Cohere2, Gemma 4). Other decoders still need a batch-compiled MXQ for
+  more than `1`, and decoders that run on one MXQ (Whisper, Qwen3-ASR, BLIP text, LFM2-Audio backbone) refuse a value
+  above `K` at load.
 
 ## 0.8.0
 

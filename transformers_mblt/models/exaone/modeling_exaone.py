@@ -17,6 +17,7 @@ from .configuration_exaone import MobilintExaoneConfig
 logger = logging.get_logger(__name__)
 
 class MobilintExaoneForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
+    _non_batch_copies = True  # batched forward runs through the shared dispatcher
     config: MobilintExaoneConfig
     base_model_prefix = "transformer"
 

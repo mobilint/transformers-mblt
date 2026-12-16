@@ -861,8 +861,8 @@ python benchmark/transformers/update_npu_prefill_chunk_size_configs.py \
   throughput. `max_batch_size` is the aggregate capacity `N * K`, where `K` is the compiled MXQ
   batch axis and the runtime launches `N = ceil(max_batch_size / K)` `qbruntime.Model` slots
   distributed round-robin across `--dev-no`. For an LLM MXQ the loaded model takes `K` when no
-  batch size is passed, and a passed batch size must be at most `K` or a multiple of `K` (a
-  non-batch MXQ, `K == 1`, loads one copy per sequence). Beam search paths stay `N = 1`.
+  batch size is passed, and a passed batch size must be at most `K` or a multiple of `K` (for a
+  plain LLM on a non-batch MXQ, `K == 1`, one copy per sequence). Beam search paths stay `N = 1`.
 - `--prefill-range`: Text-generation prefill sweep range in `start:end:step` format. This is also
   used by `transformers-mblt tps sweep --task image-text-to-text` for the VLM LLM-stage sweep.
 - `--cache-lengths`: Cache lengths for decode sweep. This is also used by the TPS CLI VLM path.

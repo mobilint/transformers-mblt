@@ -875,9 +875,11 @@ These are custom keyword parameters for Mobilint NPU execution (the compiled mod
   compiled batch size `K` (the cache `num_batches`; `16` for a Batch16 release, `1` otherwise) and uses it in place of
   the `config.json` value. A value passed to `from_pretrained` (or as `text_max_batch_size`, `base_max_batch_size`,
   and so on) must be at most `K`, which loads one copy of the MXQ, or a multiple of `K`, which loads
-  `max_batch_size / K` copies (spread over a `dev_no` list). A non-batch MXQ (`K == 1`) loads one copy per sequence,
-  and each copy runs its sequence alone. Decoders that run on one MXQ (the Whisper and Qwen3-ASR decoders with their
-  beam-search cache, and the BLIP text decoder) accept at most `K`.
+  `max_batch_size / K` copies (spread over a `dev_no` list). On a non-batch MXQ (`K == 1`) the plain LLMs (Llama,
+  Qwen2, Qwen3, EXAONE, EXAONE 4.0, Cohere2, Gemma 4) load one copy per sequence, and each copy runs its sequence
+  alone; other decoders need a batch-compiled MXQ for more than `1`. Decoders that run on one MXQ (the Whisper and
+  Qwen3-ASR decoders with their beam-search cache, the BLIP text decoder, and the LFM2-Audio backbone) accept at most
+  `K`.
 
   Only a keyword argument counts as passed: a value set on a config object (`config.max_batch_size = 32`) or saved
   into `config.json` by `save_pretrained` is replaced by `K` like any `config.json` value. MXQs without KV cache

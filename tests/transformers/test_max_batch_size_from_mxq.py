@@ -301,17 +301,29 @@ def test_benchmarks_skip_a_batch_target_without_a_batch_axis() -> None:
         loaded_text_batch_size(vlm_pipeline, 16, batch_mode="batch")
 
 
-def test_non_batch_mxq_loads_one_copy_per_sequence() -> None:
+def test_non_batch_mxq_loads_one_copy_per_sequence_for_dispatcher_decoders() -> None:
     backend = _FakeBackend(4, k=1, explicit=True)
-    create_npu_backend(backend)
+    create_npu_backend(backend, non_batch_copies=True)
     assert backend.max_batch_size == 4
     assert backend.loaded_slot_counts == [1, 4]
 
+    other = _FakeBackend(4, k=1, explicit=True)  # e.g. a Qwen3-VL text decoder, whose batched path needs K > 1
+    with pytest.raises(ValueError, match="needs an MXQ compiled with a batch axis"):
+        create_npu_backend(other)
+    assert other.mxq_models == [] and other.loaded_slot_counts == [1]
 
-@pytest.mark.parametrize(("requested", "k"), [(2, 1), (32, 16)])
-def test_single_slot_model_refuses_several_copies(requested: int, k: int) -> None:
+    batched = _FakeBackend(32, k=16, explicit=True)  # multiples of a batched K stay allowed for every decoder
+    create_npu_backend(batched)
+    assert batched.loaded_slot_counts == [1, 2]
+
+
+@pytest.mark.parametrize(
+    ("requested", "k", "message"),
+    [(2, 1, "needs an MXQ compiled with a batch axis"), (32, 16, "this model runs on one")],
+)
+def test_single_slot_model_refuses_several_copies(requested: int, k: int, message: str) -> None:
     backend = _FakeBackend(requested, k=k, explicit=True)
-    with pytest.raises(ValueError, match="this model runs on one"):
+    with pytest.raises(ValueError, match=message):
         create_npu_backend(backend, single_slot=True)
     assert backend.mxq_models == [] and backend.loaded_slot_counts == [1]
 
@@ -320,10 +332,30 @@ def test_single_slot_model_refuses_several_copies(requested: int, k: int) -> Non
     assert fits.max_batch_size == k and fits.loaded_slot_counts == [1]
 
 
-def test_single_slot_models_are_marked() -> None:
+def test_single_slot_and_non_batch_copy_models_are_marked() -> None:
     from transformers_mblt.models.blip.modeling_blip_text import MobilintBlipTextModel
+    from transformers_mblt.models.cohere2.modeling_cohere2 import MobilintCohere2ForCausalLM
+    from transformers_mblt.models.exaone.modeling_exaone import MobilintExaoneForCausalLM
+    from transformers_mblt.models.exaone4.modeling_exaone4 import MobilintExaone4ForCausalLM
+    from transformers_mblt.models.gemma4.modeling_gemma4 import MobilintGemma4ForCausalLM
+    from transformers_mblt.models.lfm2_audio.modeling_lfm2_audio import MobilintLfm2AudioBackbone
+    from transformers_mblt.models.llama.modeling_llama import MobilintLlamaForCausalLM
+    from transformers_mblt.models.qwen2.modeling_qwen2 import MobilintQwen2ForCausalLM
+    from transformers_mblt.models.qwen3.modeling_qwen3 import MobilintQwen3ForCausalLM
     from transformers_mblt.models.qwen3_asr.modeling_qwen3_asr import MobilintQwen3ASRTextModel
+    from transformers_mblt.models.qwen3_vl.modeling_qwen3_vl import MobilintQwen3VLTextModel
     from transformers_mblt.models.whisper.modeling_whisper import MobilintWhisperDecoder
 
-    assert MobilintWhisperDecoder._single_slot and MobilintQwen3ASRTextModel._single_slot
-    assert MobilintBlipTextModel._single_slot
+    single = (MobilintWhisperDecoder, MobilintQwen3ASRTextModel, MobilintBlipTextModel, MobilintLfm2AudioBackbone)
+    assert all(cls._single_slot for cls in single)
+    copies = (
+        MobilintLlamaForCausalLM,
+        MobilintQwen2ForCausalLM,
+        MobilintQwen3ForCausalLM,
+        MobilintExaoneForCausalLM,
+        MobilintExaone4ForCausalLM,
+        MobilintCohere2ForCausalLM,
+        MobilintGemma4ForCausalLM,
+    )
+    assert all(cls._non_batch_copies for cls in copies)
+    assert not MobilintQwen3VLTextModel._non_batch_copies

@@ -64,8 +64,11 @@ description: >-
 - `MultiSlotDispatcher.dispatch` runs a `K == 1` slot as a single sequence
   (`infer(inputs, None, cache_size)`), never through `qbruntime.BatchParam`: a non-batch MXQ's cache
   has no batch axis and ignores `BatchParam.cache_size`, so decoding through it restarts every step.
-  Models that run on one MXQ (`MobilintBeamCache` users, `decoder_forward`) set `_single_slot = True`,
-  and `create_npu_backend` refuses a `max_batch_size` above `K` for them.
+  Only decoders whose batched forward is that shared path set `_non_batch_copies = True` (the plain
+  LLM `ForCausalLM` classes); `create_npu_backend` refuses `max_batch_size > 1` on a `K == 1` MXQ for
+  the others (Qwen3-VL's batched deepstack path packs the Batch16 input order). Models that run on
+  one MXQ (`MobilintBeamCache` users, `decoder_forward`, the LFM2-Audio backbone) set
+  `_single_slot = True`, and `create_npu_backend` refuses a `max_batch_size` above `K` for them.
 - `dev_no` is syntactic sugar for the device-prefix component of the canonical target strings.
   Scalar pins one device, a list expands to multiple devices. Read the canonical target lists
   (`_target_cores_serialized` / `_target_clusters_serialized`, or the public accessors) at

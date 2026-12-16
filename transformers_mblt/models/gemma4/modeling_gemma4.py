@@ -40,6 +40,7 @@ class MobilintGemma4ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
     config: MobilintGemma4TextConfig
     config_class = MobilintGemma4TextConfig
     base_model_prefix = "model"
+    _non_batch_copies = True  # batched forward runs through the shared dispatcher
     # PLE input layout of the launched MXQ; read lazily, see `_uses_header_ple_layout`.
     _ple_header_layout: Optional[bool] = None
 
