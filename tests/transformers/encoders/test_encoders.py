@@ -35,6 +35,9 @@ class FakeEncoderMxq:
     def get_input_buffer_info(self):
         return [SimpleNamespace(max_width=self.max_width)]
 
+    def get_cache_infos(self):
+        return []  # an encoder body has no KV cache
+
     def infer(self, inputs):
         x = np.asarray(inputs[0], dtype=np.float64)
         assert x.ndim == 3 and x.shape[0] == 1 and x.shape[1] <= self.max_width

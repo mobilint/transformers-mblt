@@ -43,14 +43,13 @@ _TENSOR_SELECTOR_INT_DTYPES = (
 )
 
 
-def _cache_num_batches(mxq_model: Any) -> Optional[set[int]]:
-    """The distinct ``num_batches`` of ``mxq_model``'s caches (empty without caches), or ``None`` when unknown."""
-    try:
-        infos = mxq_model.get_cache_infos()
-    except AttributeError:
-        return None
+def _cache_num_batches(mxq_model: Any) -> set[int]:
+    """The distinct ``num_batches`` of ``mxq_model``'s caches, empty without caches.
+
+    ``get_cache_infos`` exists in every supported runtime (``mobilint-qb-runtime>=1.4.0``).
+    """
     counts = set()
-    for info in infos:
+    for info in mxq_model.get_cache_infos():
         try:
             counts.add(max(1, int(getattr(info, "num_batches", 1) or 1)))
         except (TypeError, ValueError):
@@ -69,10 +68,9 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
       compiled with a batch axis.
 
     MXQs without KV cache layers (vision towers, encoders) keep the requested value, which sets the number of slots,
-    and so does an MXQ whose caches disagree on ``num_batches`` (with a warning) or whose runtime is too old to report
-    its caches. The MXQ is read once, here: slot 0 is loaded first to read ``K``, and the slots are loaded again
-    (slot 0 included) only when the resolved value needs more than one. Later ``dispose`` / ``create`` cycles reuse
-    the resolved value.
+    and so does an MXQ whose caches disagree on ``num_batches`` (with a warning). The MXQ is read once, here: slot 0
+    is loaded first to read ``K``, and the slots are loaded again (slot 0 included) only when the resolved value needs
+    more than one. Later ``dispose`` / ``create`` cycles reuse the resolved value.
 
     Raises:
         ValueError: If an explicit ``max_batch_size`` does not fit the MXQ's batch size.
@@ -104,7 +102,7 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
         k = max(1, int(getattr(backend, "k_per_model", 1) or 1))
         resolved = requested
         num_batches = _cache_num_batches(mxq_models[0])
-        if num_batches is not None and len(num_batches) > 1:
+        if len(num_batches) > 1:
             logger.warning(
                 "[Mobilint] the caches of %r report different num_batches %s; keeping max_batch_size=%d.",
                 backend.mxq_path,

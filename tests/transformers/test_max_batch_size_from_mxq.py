@@ -136,20 +136,6 @@ def test_from_dict_marks_prefixed_caller_values() -> None:
     assert not getattr(eagle3.draft_npu_backend, EXPLICIT_MAX_BATCH_SIZE_ATTR, False)
 
 
-def test_unknown_kv_status_keeps_the_requested_value() -> None:
-    backend = _FakeBackend(2, k=1, explicit=True)
-    real_create = backend.create
-
-    def _create_on_old_runtime() -> None:
-        real_create()
-        backend.mxq_models = [SimpleNamespace() for _ in backend.mxq_models]  # no get_cache_infos
-
-    backend.create = _create_on_old_runtime
-    create_npu_backend(backend)
-    assert backend.max_batch_size == 2
-    assert backend.loaded_slot_counts == [1, 2]
-
-
 def test_alloc_error_reports_the_requested_batch_size() -> None:
     from transformers_mblt._npu import MobilintBackendAllocError
 

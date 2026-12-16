@@ -1946,8 +1946,8 @@ def _build_pipeline(
             # batched ``_llm_forward_batch_deepstack`` path needs the Batch16 MXQ signature, and
             # the model load itself refuses it (``modeling_utils.create_npu_backend``). Reject here
             # when a local ``--text-mxq-path`` shows ``K == 1`` so the user does not pay the load
-            # cost; the post-launch verifier covers loads that keep the requested value (a
-            # runtime without ``get_cache_infos`` or caches that disagree on ``num_batches``).
+            # cost; the post-launch verifier covers loads that keep the requested value (caches
+            # that disagree on ``num_batches``).
             _reject_qwen3_vl_batched_non_batch_text_mxq(
                 model=model,
                 task=task,

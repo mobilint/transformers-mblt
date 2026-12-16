@@ -720,7 +720,7 @@ def test_construction_launches_both_mxqs_and_relaunches_after_dispose(monkeypatc
 
     def create(self) -> None:
         events.append(("create", self.mxq_path))
-        self.mxq_models = [object()]
+        self.mxq_models = [SimpleNamespace(get_cache_infos=lambda: [])]
 
     def launch(self) -> None:
         if not self.mxq_models:
