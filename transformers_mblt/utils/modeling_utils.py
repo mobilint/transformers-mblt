@@ -1,8 +1,10 @@
 import logging
 import math
 import os
+import threading
 import time
 import warnings
+from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Literal, NamedTuple, Optional, Sequence, Union, cast
 
 import numpy as np
@@ -27,6 +29,9 @@ logger = logging.getLogger(__name__)
 
 _MXQ_DYNAMIC_AXIS_SENTINEL = -1
 _MXQ_TOKEN_AXIS_INDEX = -2
+
+# Per-thread model selection for MobilintModelMixin.use_mxq_model: {id(model): index}.
+_MXQ_MODEL_ON_THREAD = threading.local()
 
 _TENSOR_SELECTOR_INT_DTYPES = (
     torch.int8,
@@ -174,7 +179,37 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         self.npu_backend.dispose()
 
     def get_mxq_model(self):
+        index = getattr(_MXQ_MODEL_ON_THREAD, "index_by_model", {}).get(id(self))
+        if index is not None:
+            return self.npu_backend.mxq_models[index]
         return self.npu_backend.mxq_model
+
+    @contextmanager
+    def use_mxq_model(self, index: int):
+        """Make :meth:`get_mxq_model` return ``npu_backend.mxq_models[index]`` on this thread.
+
+        A backend loaded with several models (``max_batch_size`` above the compiled batch, or a
+        ``dev_no`` list) places them round-robin on its cards, but code that runs one infer per
+        input, such as the Qwen3-VL vision encoder, reaches the NPU through ``get_mxq_model()``
+        and so always used the first one. A caller that encodes on several threads selects one
+        model per thread with this, so the images run on every card at once. Other threads, and
+        this thread after the block, keep the first model.
+        """
+        models = self.npu_backend.mxq_models
+        if not 0 <= index < len(models):
+            raise IndexError(f"use_mxq_model({index}): the backend has {len(models)} model(s).")
+        index_by_model = getattr(_MXQ_MODEL_ON_THREAD, "index_by_model", None)
+        if index_by_model is None:
+            index_by_model = _MXQ_MODEL_ON_THREAD.index_by_model = {}
+        previous = index_by_model.get(id(self))
+        index_by_model[id(self)] = index
+        try:
+            yield models[index]
+        finally:
+            if previous is None:
+                index_by_model.pop(id(self), None)
+            else:
+                index_by_model[id(self)] = previous
 
     @classmethod
     def get_mobilint_cache_cls(cls) -> type[MobilintCache]:
