@@ -78,10 +78,9 @@ def test_explicit_value_up_to_or_a_multiple_of_k_is_kept(requested: int, slots: 
     assert len(backend.mxq_models) == slots[-1]
 
 
-@pytest.mark.parametrize(("requested", "k", "allowed"), [(20, 16, "at most 16 or a multiple of 16"), (2, 1, "use 1")])
-def test_explicit_value_that_does_not_fit_is_refused(requested: int, k: int, allowed: str) -> None:
-    backend = _FakeBackend(requested, k=k, explicit=True)
-    with pytest.raises(ValueError, match=allowed):
+def test_explicit_value_that_does_not_fit_is_refused() -> None:
+    backend = _FakeBackend(20, k=16, explicit=True)
+    with pytest.raises(ValueError, match="at most 16 or a multiple of 16"):
         create_npu_backend(backend)
     assert backend.mxq_models == [] and backend.disposed == 1
     assert backend.loaded_slot_counts == [1]  # refused after reading K, before loading the other slots
@@ -300,3 +299,10 @@ def test_benchmarks_skip_a_batch_target_without_a_batch_axis() -> None:
         loaded_batch_size(text_pipeline, 16, override=None, batch_mode=batch_mode_batch)
     with pytest.raises(ValueError, match="not a batch target"):
         loaded_text_batch_size(vlm_pipeline, 16, batch_mode="batch")
+
+
+def test_non_batch_mxq_loads_one_copy_per_sequence() -> None:
+    backend = _FakeBackend(4, k=1, explicit=True)
+    create_npu_backend(backend)
+    assert backend.max_batch_size == 4
+    assert backend.loaded_slot_counts == [1, 4]

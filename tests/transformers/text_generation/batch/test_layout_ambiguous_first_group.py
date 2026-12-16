@@ -16,6 +16,7 @@ must survive the merge intact.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
 from typing import List
 
 import numpy as np
@@ -54,7 +55,8 @@ class _DynamicAxisMxq:
 
     def infer(self, inputs, _extra, cache_size, batch_params=None):
         chunk = np.asarray(inputs[0])
-        assert batch_params is not None, "layout regression test targets the batched path"
+        if batch_params is None:  # a K == 1 slot runs its one row as a single sequence
+            batch_params = [SimpleNamespace(sequence_length=chunk.shape[-2], cache_size=cache_size, cache_id=0)]
         total_tokens = sum(int(p.sequence_length) for p in batch_params)
         # Encode ``(row_idx_within_group, token_idx_within_row)`` into every
         # vocab entry so the assertion below can spot layout truncation.

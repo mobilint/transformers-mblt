@@ -30,9 +30,10 @@ class StaticLastOnlyMxq:
     recorded so tests can assert chunk boundaries.
     """
 
-    def __init__(self, vocab_size: int = 5, max_width: int = 4):
+    def __init__(self, vocab_size: int = 5, max_width: int = 4, single_offset: float = 0.0):
         self.vocab_size = vocab_size
         self.max_width = max_width
+        self.single_offset = single_offset  # added to single-sequence outputs, to tell Models apart
         self.calls: list[dict] = []
         self._batched_counter = 0
 
@@ -47,7 +48,9 @@ class StaticLastOnlyMxq:
         chunk = np.asarray(inputs[0])
         if batch_params is None:
             self.calls.append({"shape": tuple(chunk.shape), "cache_size": int(cache_size)})
-            return [np.full((1, 1, self.vocab_size), fill_value=float(cache_size), dtype=np.float32)]
+            return [
+                np.full((1, 1, self.vocab_size), fill_value=float(cache_size) + self.single_offset, dtype=np.float32)
+            ]
 
         self._batched_counter += 1
         active_batch = len(batch_params)

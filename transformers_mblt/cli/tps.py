@@ -1186,9 +1186,8 @@ def _enforce_batched_mxq_core_mode_constraint(args: argparse.Namespace) -> None:
     the true value.
 
     Non-batch MXQ (effective batch axis ``== 1``) with ``--batch-size B > 1``
-    is not this guard's concern: a non-batch LLM MXQ refuses it at model load
-    (``modeling_utils.create_npu_backend``), and MXQs without KV cache layers
-    fan out across ``N`` slots regardless of the core mode.
+    is not this guard's concern: the model loads ``N`` copies of the MXQ and
+    runs one sequence on each, regardless of the core mode.
     """
     model = getattr(args, "model", None)
     if not model:
@@ -1428,7 +1427,7 @@ def _resolve_effective_qwen3_vl_batch(
     MXQ batch axis and ``N`` is the launched slot count. When the caller omits
     ``--batch-size``, the model load takes the text MXQ's ``K``, so a Batch16
     release with a Hub-relative ``K == 1`` override loads with ``1``; a
-    caller ``--batch-size B > 1`` on that override is refused at load. The
+    caller ``--batch-size B > 1`` on that override loads ``B`` copies. The
     Qwen3-VL post-launch guard reads this resolved aggregate, not just the
     explicit CLI flag.
 
@@ -1943,11 +1942,9 @@ def _build_pipeline(
         # release is detected as EAGLE-3.
         if _is_vlm_task(task):
             # ``text_max_batch_size = B > 1`` on a non-batch text MXQ (``K == 1``) cannot run: the
-            # batched ``_llm_forward_batch_deepstack`` path needs the Batch16 MXQ signature, and
-            # the model load itself refuses it (``modeling_utils.create_npu_backend``). Reject here
-            # when a local ``--text-mxq-path`` shows ``K == 1`` so the user does not pay the load
-            # cost; the post-launch verifier covers loads that keep the requested value (caches
-            # that disagree on ``num_batches``).
+            # batched ``_llm_forward_batch_deepstack`` path needs the Batch16 MXQ signature. Reject
+            # here when a local ``--text-mxq-path`` shows ``K == 1`` so the user does not pay the
+            # load cost; the post-launch verifier covers the other releases.
             _reject_qwen3_vl_batched_non_batch_text_mxq(
                 model=model,
                 task=task,
@@ -5126,8 +5123,8 @@ def add_tps_parser(
                 "batch size for synthetic inputs; defaults to model max_batch_size when available. "
                 "max_batch_size is the aggregate capacity N*K, where K is the MXQ's compiled batch "
                 "axis and N = ceil(max_batch_size / K) Model slots are launched across the target "
-                "device set. A non-batch LLM MXQ (K=1) accepts only 1; other values must be at most K "
-                "or a multiple of K. EAGLE-3 releases only support batch size 1. Qwen3-VL VLM batching "
+                "device set. Values must be at most K or a multiple of K; a non-batch MXQ (K=1) loads one "
+                "copy per sequence. EAGLE-3 releases only support batch size 1. Qwen3-VL VLM batching "
                 "requires a batched (Batch16) text MXQ; non-batch text releases are rejected."
             ),
         )

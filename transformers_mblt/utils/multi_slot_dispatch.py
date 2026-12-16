@@ -429,6 +429,17 @@ class MultiSlotDispatcher:
             ]
             return inputs_embeds_numpy.shape, infer_inputs, batch_params, g_seq_lens
 
+        k_per_model = self.k_per_model
+
+        def _infer(m_idx: int, infer_inputs: List[np.ndarray], batch_params: List[qbruntime.BatchParam]):
+            if k_per_model == 1:
+                # A non-batch MXQ holds one sequence per Model. Its cache has no batch axis and it ignores
+                # ``BatchParam.cache_size``, so run the row as a single sequence.
+                if len(batch_params) != 1:
+                    raise RuntimeError(f"a non-batch MXQ Model got {len(batch_params)} rows in one infer")
+                return mxq_models[m_idx].infer(infer_inputs, None, batch_params[0].cache_size)
+            return mxq_models[m_idx].infer(infer_inputs, None, 0, batch_params)
+
         # Single-group fast path: keep the pre-refactor behavior verbatim
         # (one blocking infer call, no thread pool overhead). Covers N == 1
         # backends and multi-slot backends whose batch lands on one Model.
@@ -439,13 +450,13 @@ class MultiSlotDispatcher:
             )
             if count_npu_time:
                 t0 = time.perf_counter()
-                result = mxq_models[m_idx].infer(infer_inputs, None, 0, batch_params)
+                result = _infer(m_idx, infer_inputs, batch_params)
                 elapsed = time.perf_counter() - t0
                 phase: PhaseName = phase_override or _classify_phase()
                 if record_npu_time is not None:
                     record_npu_time(phase, elapsed)
             else:
-                result = mxq_models[m_idx].infer(infer_inputs, None, 0, batch_params)
+                result = _infer(m_idx, infer_inputs, batch_params)
             if result is None:
                 raise RuntimeError("mxq infer result is None!")
             return result[0], input_shape
@@ -465,7 +476,7 @@ class MultiSlotDispatcher:
             m_idx = groups[gi][0]
             _shape, infer_inputs, batch_params, _seq_lens = per_group_payload[gi]
             t0 = time.perf_counter()
-            result = mxq_models[m_idx].infer(infer_inputs, None, 0, batch_params)
+            result = _infer(m_idx, infer_inputs, batch_params)
             group_elapsed[gi] = time.perf_counter() - t0
             if result is None:
                 raise RuntimeError("mxq infer result is None!")

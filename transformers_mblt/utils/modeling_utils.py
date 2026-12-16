@@ -63,9 +63,8 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
     Applies to MXQs with KV cache layers (LLM decoders), where ``K`` is the cache ``num_batches``:
 
     - ``max_batch_size`` not passed by the caller: the ``config.json`` value is replaced by ``K``.
-    - Passed: it must be at most ``K`` or a multiple of ``K`` (``N = max_batch_size / K`` slots), and ``1`` when
-      ``K == 1``. A non-batch MXQ cannot serve batched decoding, because ``qbruntime.BatchParam`` needs a cache
-      compiled with a batch axis.
+    - Passed: it must be at most ``K`` or a multiple of ``K`` (``N = max_batch_size / K`` slots). A non-batch MXQ
+      (``K == 1``) loads one copy per sequence, and the dispatcher runs each as a single sequence.
 
     MXQs without KV cache layers (vision towers, encoders) keep the requested value, which sets the number of slots,
     and so does an MXQ whose caches disagree on ``num_batches`` (with a warning). The MXQ is read once, here: slot 0
@@ -124,14 +123,10 @@ def create_npu_backend(backend: MobilintNPUBackend) -> None:
                         else "",
                     )
                 resolved = k
-            elif (k == 1 and requested > 1) or (requested > k and requested % k):
-                allowed = "1" if k == 1 else f"at most {k} or a multiple of {k}"
-                hint = ""
-                if k == 1:
-                    hint = " Batched decoding needs an MXQ compiled with a batch axis (a Batch16 release)."
+            elif requested > k and requested % k:
                 raise ValueError(
                     f"max_batch_size={requested} does not fit {backend.mxq_path!r}, "
-                    f"whose compiled batch size is {k}; use {allowed}.{hint}"
+                    f"whose compiled batch size is {k}; use at most {k} or a multiple of {k}."
                 )
         backend.max_batch_size = resolved
         if math.ceil(resolved / k) > len(mxq_models):

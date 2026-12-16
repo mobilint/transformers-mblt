@@ -58,10 +58,12 @@ description: >-
 - `modeling_utils.create_npu_backend` resolves `max_batch_size` once, on the first model load, for
   MXQs with KV cache layers: without a caller value the `config.json` value is replaced by `K`; a
   value passed to `from_pretrained` (marked by `mark_explicit_max_batch_size` in the config
-  `from_dict` paths) must be at most `K` or a multiple of `K`, and `1` when `K == 1`, because
-  `qbruntime.BatchParam` needs a cache compiled with a batch axis. MXQs without KV cache layers
-  (vision towers, encoders) keep the requested value, so a `K == 1` MXQ still fans out to
-  `N = max_batch_size` slots there.
+  `from_dict` paths) must be at most `K` or a multiple of `K`. MXQs without KV cache layers
+  (vision towers, encoders) keep the requested value, so a `K == 1` MXQ fans out to
+  `N = max_batch_size` slots there too.
+- `MultiSlotDispatcher.dispatch` runs a `K == 1` slot as a single sequence
+  (`infer(inputs, None, cache_size)`), never through `qbruntime.BatchParam`: a non-batch MXQ's cache
+  has no batch axis and ignores `BatchParam.cache_size`, so decoding through it restarts every step.
 - `dev_no` is syntactic sugar for the device-prefix component of the canonical target strings.
   Scalar pins one device, a list expands to multiple devices. Read the canonical target lists
   (`_target_cores_serialized` / `_target_clusters_serialized`, or the public accessors) at
