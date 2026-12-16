@@ -4,6 +4,9 @@
 
 ### Added
 
+- `use_mxq_model(index)` on every Mobilint model: inside the block, `get_mxq_model()` returns
+  `npu_backend.mxq_models[index]` on the calling thread only. A caller holding one model per card (a `dev_no` list)
+  can run concurrent single-input calls, such as Qwen3-VL image encoding, on different cards.
 - Static Qwen3-VL releases whose `config.json` records `static_image_token_offset` and
   `static_image_token_length` (as `mobilint/Qwen3-VL-2B-Instruct-static-256x256-Batch16-aries-rb` does) reject
   prompts whose image placeholders are not at those KV slots, such as a system prompt or text before the image, instead

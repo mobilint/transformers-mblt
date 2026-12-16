@@ -871,6 +871,32 @@ These are custom keyword parameters for Mobilint NPU execution (the compiled mod
 
   Example: `target_clusters=[0]`
 
+#### Choosing a model per thread
+
+A backend loaded with several models (a `dev_no` list, or `max_batch_size` above the compiled batch) keeps them in
+`npu_backend.mxq_models`. The text path spreads batch rows over them, but code that runs one infer per input, such as
+the Qwen3-VL vision encoder, reaches the NPU through `get_mxq_model()` and uses the first model. Inside
+`use_mxq_model(index)`, `get_mxq_model()` returns `mxq_models[index]` on the calling thread only, so several threads
+can encode on different cards at once:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+visual = model.model.visual  # loaded with vision_dev_no=[0, 1] and vision_max_batch_size=2
+
+
+def encode(index, pixel_values, grid_thw):
+    with visual.use_mxq_model(index):
+        return visual(pixel_values, grid_thw)
+
+
+with ThreadPoolExecutor(2) as pool:
+    outputs = list(pool.map(encode, [0, 1], [pixels_a, pixels_b], [grid_a, grid_b]))
+```
+
+Other threads, and the calling thread after the block, keep the first model. An index outside `mxq_models` raises
+`IndexError`.
+
 #### Prefixes for multi-backend models
 
 Some architectures have multiple `mxq` files (e.g. encoder-decoder models, or vision-language models with separate text/vision backends). In that case, you can target a specific sub-module by prefixing the parameter name:
