@@ -338,7 +338,7 @@ class MobilintQwen2VisionTransformerPretrainedModel(MobilintModelMixin, Mobilint
         if uses_dynamic:
             outputs = []
             for mxq_input in mxq_inputs:
-                result = self.npu_backend.mxq_models[0].infer(mxq_input)
+                result = self.get_mxq_model().infer(mxq_input)
                 if result is None:
                     raise RuntimeError("Qwen2-VL dynamic vision MXQ inference returned None")
                 outputs.append(self._flatten_encoder_output(torch.as_tensor(result[0]), batch_size=1))

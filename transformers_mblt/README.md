@@ -897,6 +897,11 @@ with ThreadPoolExecutor(2) as pool:
 Other threads, and the calling thread after the block, keep the first model. An index outside `mxq_models` raises
 `IndexError`.
 
+`mxq_forward()` and the vision encoders of Qwen2-VL, Qwen3-VL, Qwen3.5, BLIP and SigLIP reach the NPU through
+`get_mxq_model()`, so they follow `use_mxq_model()`. New model code must do the same: `self.get_mxq_model().infer(...)`,
+not `npu_backend.mxq_models[0].infer(...)`. `tests/test_use_mxq_model.py` fails on a call that bypasses it, unless the
+call is listed there with the reason it must stay on the first model (Sarashina's single-slot decoder, for example).
+
 #### Prefixes for multi-backend models
 
 Some architectures have multiple `mxq` files (e.g. encoder-decoder models, or vision-language models with separate text/vision backends). In that case, you can target a specific sub-module by prefixing the parameter name:

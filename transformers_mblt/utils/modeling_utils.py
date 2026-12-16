@@ -602,7 +602,7 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     ):
         input_numpy = input.type(torch.float32).cpu().numpy()
 
-        result = self.npu_backend.mxq_models[0].infer([input_numpy])
+        result = self.get_mxq_model().infer([input_numpy])
         assert result is not None, "mxq infer result is None!"
 
         output = torch.tensor(result[0], dtype=input.dtype, device=input.device)
