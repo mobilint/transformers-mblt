@@ -116,6 +116,14 @@ class _FakeItem:
         self.markers.append(marker)
 
 
+def _test_module(**attributes: object) -> ModuleType:
+    """A real module object: conftest only reads ``item.module`` when it is a ``ModuleType``, as pytest gives it."""
+    module = ModuleType("fake_test_module")
+    for name, value in attributes.items():
+        setattr(module, name, value)
+    return module
+
+
 def test_encoder_override_does_not_force_decoder_core_mode():
     config = _make_config(
         encoder_core_mode="global8",
@@ -523,7 +531,7 @@ def test_vlm_batch_validation_rejects_fixed_text_mode():
 
 def test_transformers_collection_deselects_nondefault_models_by_default():
     config = _make_config()
-    module = SimpleNamespace(
+    module = _test_module(
         MODEL_PATHS=(
             "mobilint/Qwen2.5-0.5B-Instruct",
             "mobilint/Qwen2.5-7B-Instruct",
@@ -549,7 +557,7 @@ def test_transformers_collection_deselects_nondefault_models_by_default():
 
 def test_transformers_collection_keeps_nondefault_models_with_keyword_filter():
     config = _make_config(explicit_args=("-k", "7B"))
-    module = SimpleNamespace(
+    module = _test_module(
         MODEL_PATHS=(
             "mobilint/Qwen2.5-0.5B-Instruct",
             "mobilint/Qwen2.5-7B-Instruct",
@@ -587,7 +595,7 @@ def test_transformers_collection_keeps_explicit_nondefault_nodeid_selection():
             "test_qwen3_vl[mobilint/Qwen3-VL-8B-Instruct]",
         ),
     )
-    module = SimpleNamespace(
+    module = _test_module(
         MODEL_PATHS=(
             "mobilint/Qwen3-VL-4B-Instruct",
             "mobilint/Qwen3-VL-8B-Instruct",
