@@ -58,19 +58,18 @@ def tiny_text_config(**overrides) -> dict:
 class ReferenceLanguageMxq:
     """The language MXQ as the runtime exposes it, computed by an upstream ``Gemma4ForCausalLM``.
 
-    Inputs: ``(1, S, hidden)`` and the per-layer embeddings, layer-major ``(layers, S, ple)`` (``header=True``) or
-    flat ``(1, S, layers * ple)``. The KV cache persists per ``cache_id``; ``cache_size`` is the number of tokens
-    already in it. Returns raw LM-head logits for every token.
+    Inputs: ``(1, S, hidden)`` and the layer-major per-layer embeddings ``(layers, S, ple)``. The KV cache persists
+    per ``cache_id``; ``cache_size`` is the number of tokens already in it. Returns raw LM-head logits for every
+    token.
     """
 
-    def __init__(self, reference: Gemma4ForCausalLM, *, header: bool = True, max_width: int = 128):
-        self.reference, self.header, self.max_width = reference, header, max_width
+    def __init__(self, reference: Gemma4ForCausalLM, *, max_width: int = 128):
+        self.reference, self.max_width = reference, max_width
         self.slots: dict[int, DynamicCache] = {}
         self.calls: list[tuple[int, int, int]] = []  # (cache_id, cache_size, tokens)
 
     def get_model_input_shape(self):
-        ple_shape = (LAYERS, -1, PLE) if self.header else (1, -1, LAYERS * PLE)
-        return [(1, -1, HIDDEN), ple_shape]
+        return [(1, -1, HIDDEN), (LAYERS, -1, PLE)]
 
     def get_model_output_shape(self):
         return [(1, -1, VOCAB_SIZE)]
@@ -114,10 +113,8 @@ class ReferenceLanguageMxq:
         embeds = torch.from_numpy(np.asarray(inputs[0], dtype=np.float32)).reshape(1, -1, HIDDEN)
         total = embeds.shape[1]
         per_layer = torch.from_numpy(np.asarray(inputs[1], dtype=np.float32))
-        expected = (LAYERS, total, PLE) if self.header else (1, total, LAYERS * PLE)
-        assert tuple(per_layer.shape) == expected, f"per-layer input {tuple(per_layer.shape)} is not {expected}"
-        per_layer = per_layer.transpose(0, 1) if self.header else per_layer.reshape(total, LAYERS, PLE)
-        per_layer = per_layer[None]  # (1, S, layers, ple), as upstream takes it
+        assert tuple(per_layer.shape) == (LAYERS, total, PLE), f"per-layer input {tuple(per_layer.shape)}"
+        per_layer = per_layer.transpose(0, 1)[None]  # (1, S, layers, ple), as upstream takes it
 
         if batch_params is None:
             return [self._run(embeds, per_layer, 0, int(cache_size))[None].numpy()]
@@ -145,18 +142,19 @@ def _reference(**overrides) -> Gemma4ForCausalLM:
     return Gemma4ForCausalLM(config).eval()
 
 
-def _load(path, reference, *, header: bool = True, slots: int = 1, **config_overrides):
+def _load(path, reference, *, slots: int = 1, **config_overrides):
     MobilintGemma4TextConfig(**tiny_text_config(**config_overrides)).save_pretrained(path)
+    # Releases store both tables scaled, as upstream's scaled embeddings return them.
     save_file(
         {
-            "model.embed_tokens.weight": reference.model.embed_tokens.weight.detach().clone(),
-            "model.embed_tokens_per_layer.weight": reference.model.embed_tokens_per_layer.weight.detach().clone(),
+            "model.embed_tokens.weight": reference.model.embed_tokens.weight.detach() * HIDDEN**0.5,
+            "model.embed_tokens_per_layer.weight": reference.model.embed_tokens_per_layer.weight.detach() * PLE**0.5,
         },
         str(path / "model.safetensors"),
     )
     transformers_mblt.register()
     model = AutoModelForCausalLM.from_pretrained(str(path))  # MobilintConfigMixin configs need a str path
-    mxqs = [ReferenceLanguageMxq(reference, header=header) for _ in range(slots)]
+    mxqs = [ReferenceLanguageMxq(reference) for _ in range(slots)]
     model.npu_backend = FakeBackend(mxqs[0], n_slots=slots)
     model.npu_backend.mxq_models = mxqs
     return model, mxqs
@@ -171,15 +169,14 @@ PROMPT = torch.tensor([[2, 11, 12, 13, 40, 41, 42, 43, 44, 14, 13, 11, 16, 13]])
 
 
 @pytest.mark.usefixtures("no_npu")
-@pytest.mark.parametrize("header", [True, False], ids=["header", "flat"])
-def test_logits_and_greedy_generation_match_upstream(tmp_path, header: bool) -> None:
+def test_logits_and_greedy_generation_match_upstream(tmp_path) -> None:
     reference = _reference()
     mask = torch.ones_like(PROMPT)
     with torch.no_grad():
         expected_logits = reference(input_ids=PROMPT).logits
     expected_tokens = _greedy(reference, input_ids=PROMPT, attention_mask=mask)
 
-    model, (mxq,) = _load(tmp_path, reference, header=header)
+    model, (mxq,) = _load(tmp_path, reference)
     assert type(model).__name__ == "MobilintGemma4ForCausalLM"
     logits = model(input_ids=PROMPT, logits_to_keep=0).logits
     assert float(logits.abs().max()) <= 30.0  # soft-capped on the host
@@ -241,32 +238,6 @@ def test_generation_from_embeddings_matches_generation_from_ids(tmp_path) -> Non
 
 
 @pytest.mark.usefixtures("no_npu")
-def test_single_row_left_padding_stays_out_of_the_kv_cache(tmp_path) -> None:
-    reference = _reference()
-    model, (mxq,) = _load(tmp_path, reference)
-    ones = torch.ones_like(PROMPT)
-    expected_logits = model(input_ids=PROMPT, logits_to_keep=0).logits
-    expected_tokens = _greedy(model, input_ids=PROMPT, attention_mask=ones)
-
-    padded = torch.cat([torch.zeros((1, 3), dtype=torch.long), PROMPT], dim=1)
-    mask = torch.cat([torch.zeros((1, 3), dtype=torch.long), ones], dim=1)
-    mxq.calls.clear()
-    logits = model(input_ids=padded, attention_mask=mask, logits_to_keep=0).logits
-    assert mxq.calls == [(0, 0, PROMPT.shape[1])]
-    assert bool(torch.isneginf(logits[:, :3]).all())
-    torch.testing.assert_close(logits[:, 3:], expected_logits)
-    assert _greedy(model, input_ids=padded, attention_mask=mask) == expected_tokens
-
-
-@pytest.mark.usefixtures("no_npu")
-def test_launch_reads_the_per_layer_layout(tmp_path) -> None:
-    model, _ = _load(tmp_path, _reference(), header=False)
-    model.npu_backend.launch = lambda: None
-    model.launch()
-    assert model._ple_header_layout is False
-
-
-@pytest.mark.usefixtures("no_npu")
 def test_batched_generation_routes_each_rows_per_layer_inputs(tmp_path) -> None:
     reference = _reference()
     short = PROMPT[:, :9]
@@ -281,12 +252,14 @@ def test_batched_generation_routes_each_rows_per_layer_inputs(tmp_path) -> None:
 
 
 @pytest.mark.usefixtures("no_npu")
-def test_an_mxq_with_other_inputs_is_refused(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "shapes",
+    [[(1, -1, HIDDEN)], [(1, -1, HIDDEN), (1, -1, LAYERS * PLE)], [(1, -1, HIDDEN), (LAYERS + 1, -1, PLE)]],
+    ids=["one-input", "flat-per-layer", "other-layer-count"],
+)
+def test_launch_refuses_an_mxq_with_other_inputs(tmp_path, shapes) -> None:
     model, (mxq,) = _load(tmp_path, _reference())
-    mxq.get_model_input_shape = lambda: [(1, -1, HIDDEN)]
-    with pytest.raises(ValueError, match="takes the token embeddings .* and then the per-layer embeddings"):
-        model(input_ids=PROMPT)
-
-    mxq.get_model_input_shape = lambda: [(1, -1, HIDDEN), (LAYERS + 1, -1, PLE)]
-    with pytest.raises(ValueError, match="does not match this config"):
-        model(input_ids=PROMPT)
+    model.npu_backend.launch = lambda: None
+    mxq.get_model_input_shape = lambda: shapes
+    with pytest.raises(ValueError, match="takes the token embeddings .* and the layer-major per-layer embeddings"):
+        model.launch()

@@ -913,6 +913,7 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         attention_mask: Optional[torch.Tensor] = None,
         logits_to_keep: Union[int, torch.Tensor] = 1,
         extra_inputs: Optional[np.ndarray] = None,
+        pack_extra_inputs: Optional[Callable[..., list[np.ndarray]]] = None,
     ):
         """Chunked MXQ prefill / decode with HF-style ``logits_to_keep``.
 
@@ -939,6 +940,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         eval / logit collection should know this cost is inherent to
         last-only compiled models. A runtime WARNING fires once per model
         instance on the first Path 3 entry to surface the cost.
+
+        ``pack_extra_inputs`` gives a multi-input decoder's other inputs for both paths, with the signature
+        :meth:`_llm_forward_batch` documents: the single-row path calls it with ``cache_ids=[0]`` and each chunk's
+        window. ``extra_inputs`` is the single-row-only form: one array sliced along axis 1.
         """
         resolved_npu_prefill_chunk_size = self.resolve_npu_prefill_chunk_size(npu_prefill_chunk_size)
         self.npu_time = 0.0 if count_npu_time else None
@@ -952,6 +957,7 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
                 resolved_npu_prefill_chunk_size,
                 count_npu_time=count_npu_time,
                 logits_to_keep=logits_to_keep,
+                pack_extra_inputs=pack_extra_inputs,
             )
 
         inputs_embeds_numpy = inputs_embeds.type(torch.float32).cpu().numpy()
@@ -980,6 +986,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             infer_inputs = [chunk]
             if extra_inputs is not None:
                 infer_inputs.append(extra_inputs[:, start:end, :])
+            if pack_extra_inputs is not None:
+                infer_inputs.extend(
+                    pack_extra_inputs(chunk_start=start, sequence_lengths_chunks=[end - start], cache_ids=[0])
+                )
             if count_npu_time:
                 t0 = time.perf_counter()
                 result = mxq_model.infer(infer_inputs, None, cache_size)

@@ -723,22 +723,23 @@ model, such as `google/gemma-4-E2B-it`, for text generation. It needs a Transfor
 `transformers.models.gemma4` (tested with 5.16.1). Image and audio inputs are not supported yet.
 
 The language MXQ (qbcompiler `--part language`, `<model>_language.mxq`) holds the decoder and the LM head. The host
-looks up two tables from `model.safetensors`, stored under the upstream names and unscaled:
+looks up two tables from `model.safetensors`, stored under the upstream names and already multiplied by upstream's
+scales, the way other releases fold a rotation into their tables:
 
-| Weight | Shape | MXQ input |
-| --- | --- | --- |
-| `model.embed_tokens.weight` | `vocab_size x hidden_size` | rows times `sqrt(hidden_size)`, `(1, S, hidden_size)` |
-| `model.embed_tokens_per_layer.weight` | `vocab_size_per_layer_input x (num_hidden_layers * hidden_size_per_layer_input)` | rows times `sqrt(hidden_size_per_layer_input)`, `(num_hidden_layers, S, hidden_size_per_layer_input)` |
+| Weight | Shape | Stored as | MXQ input |
+| --- | --- | --- | --- |
+| `model.embed_tokens.weight` | `vocab_size x hidden_size` | upstream rows times `sqrt(hidden_size)` | `(1, S, hidden_size)` |
+| `model.embed_tokens_per_layer.weight` | `vocab_size_per_layer_input x (num_hidden_layers * hidden_size_per_layer_input)` | upstream rows times `sqrt(hidden_size_per_layer_input)` | `(num_hidden_layers, S, hidden_size_per_layer_input)` |
 
-An MXQ compiled with `--ple-layout stock` takes the per-layer embeddings as
-`(1, S, num_hidden_layers * hidden_size_per_layer_input)` instead; the model reads the layout from the MXQ at launch.
-The per-layer table of E2B is 4.7 GB in bfloat16, so keep `"dtype": "bfloat16"` in `config.json`: the lookup is
-scaled in float32, which is exact for a bfloat16 table, and a float32 table would take twice the memory.
+Only the layer-major per-layer input above (qbcompiler's default) is supported; launching an MXQ with other inputs,
+such as `--ple-layout stock`'s `(1, S, num_hidden_layers * hidden_size_per_layer_input)`, raises `ValueError`. The
+per-layer table of E2B is 4.7 GB in bfloat16, so keep `"dtype": "bfloat16"` in `config.json`.
 
 The MXQ returns raw logits; `final_logit_softcapping` from `config.json` is applied on the host. `forward` takes
 `input_ids`, or `inputs_embeds` together with `per_layer_inputs` (`model.embed_input_ids(ids)` and
-`model.get_per_layer_inputs(ids)` return both, already scaled). Unlike upstream, `inputs_embeds` alone is rejected.
-`position_ids` is ignored, because RoPE is inside the MXQ.
+`model.get_per_layer_inputs(ids)` return both). Unlike upstream, `inputs_embeds` alone is rejected. `position_ids` is
+ignored, because RoPE is inside the MXQ. Both inputs go through the shared `llm_forward`, like other decoders: with
+`max_batch_size` 1 an `attention_mask` is not applied, so pass unpadded prompts.
 
 NPU runs cover a Gemma 4 E2B language MXQ in `single`, `global4` and `global8` core modes. That MXQ has no batch axis,
 so `max_batch_size=N` loads it `N` times and runs one sequence on each copy. That MXQ is MXQv8, which qbruntime
