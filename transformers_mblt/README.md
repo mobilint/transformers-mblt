@@ -739,7 +739,7 @@ The MXQ returns raw logits; `final_logit_softcapping` from `config.json` is appl
 `input_ids`, or `inputs_embeds` together with `per_layer_inputs` (`model.embed_input_ids(ids)` and
 `model.get_per_layer_inputs(ids)` return both). Unlike upstream, `inputs_embeds` alone is rejected. `position_ids` is
 ignored, because RoPE is inside the MXQ. Both inputs go through the shared `llm_forward`, like other decoders: with
-`max_batch_size` 1 an `attention_mask` is not applied, so pass unpadded prompts.
+`max_batch_size` 1 a padded `attention_mask` raises `ValueError`, so pass unpadded prompts there.
 
 NPU runs cover a Gemma 4 E2B language MXQ in `single`, `global4` and `global8` core modes. That MXQ has no batch axis,
 so `max_batch_size=N` loads it `N` times and runs one sequence on each copy. That MXQ is MXQv8, which qbruntime

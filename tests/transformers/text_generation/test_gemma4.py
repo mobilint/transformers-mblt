@@ -238,6 +238,18 @@ def test_generation_from_embeddings_matches_generation_from_ids(tmp_path) -> Non
 
 
 @pytest.mark.usefixtures("no_npu")
+def test_single_row_refuses_a_padded_mask_before_inference(tmp_path) -> None:
+    model, (mxq,) = _load(tmp_path, _reference())
+    padded = torch.cat([torch.zeros((1, 3), dtype=torch.long), PROMPT], dim=1)
+    mask = torch.cat([torch.zeros((1, 3), dtype=torch.long), torch.ones_like(PROMPT)], dim=1)
+    with pytest.raises(ValueError, match="padded attention_mask needs max_batch_size > 1"):
+        model(input_ids=padded, attention_mask=mask)
+    assert mxq.calls == []
+    model(input_ids=PROMPT, attention_mask=torch.ones_like(PROMPT))  # an unpadded mask runs
+    assert len(mxq.calls) == 1
+
+
+@pytest.mark.usefixtures("no_npu")
 def test_batched_generation_routes_each_rows_per_layer_inputs(tmp_path) -> None:
     reference = _reference()
     short = PROMPT[:, :9]
@@ -254,8 +266,13 @@ def test_batched_generation_routes_each_rows_per_layer_inputs(tmp_path) -> None:
 @pytest.mark.usefixtures("no_npu")
 @pytest.mark.parametrize(
     "shapes",
-    [[(1, -1, HIDDEN)], [(1, -1, HIDDEN), (1, -1, LAYERS * PLE)], [(1, -1, HIDDEN), (LAYERS + 1, -1, PLE)]],
-    ids=["one-input", "flat-per-layer", "other-layer-count"],
+    [
+        [(1, -1, HIDDEN)],
+        [(1, -1, HIDDEN), (1, -1, LAYERS * PLE)],
+        [(1, -1, HIDDEN), (LAYERS + 1, -1, PLE)],
+        [(1, -1, HIDDEN), (LAYERS, -1, PLE + 1)],
+    ],
+    ids=["one-input", "flat-per-layer", "other-layer-count", "other-ple-width"],
 )
 def test_launch_refuses_an_mxq_with_other_inputs(tmp_path, shapes) -> None:
     model, (mxq,) = _load(tmp_path, _reference())

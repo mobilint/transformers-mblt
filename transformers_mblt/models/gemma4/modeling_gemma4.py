@@ -77,7 +77,12 @@ class MobilintGemma4ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
         """Refuse an MXQ whose inputs are not ``(1, S, hidden_size)`` and ``(layers, S, ple)``."""
         shapes = [tuple(int(d) for d in shape) for shape in self.npu_backend.mxq_models[0].get_model_input_shape()]
         hidden_size = int(self.config.hidden_size)
-        if len(shapes) != 2 or shapes[0][-1] != hidden_size or shapes[1][0] != self.num_ple_layers:
+        if (
+            len(shapes) != 2
+            or shapes[0][-1] != hidden_size
+            or len(shapes[1]) != 3
+            or (shapes[1][0], shapes[1][-1]) != (self.num_ple_layers, self.ple_size)
+        ):
             raise ValueError(
                 f"{getattr(self.config, 'mxq_path', None)}: a Gemma 4 language MXQ takes the token embeddings "
                 f"(1, S, {hidden_size}) and the layer-major per-layer embeddings ({self.num_ple_layers}, S, "
@@ -154,6 +159,10 @@ class MobilintGemma4ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
         per_layer_inputs = per_layer_inputs.reshape(*inputs_embeds.shape[:2], self.num_ple_layers, self.ple_size)
 
         effective_attention_mask = self.resolve_batched_attention_mask(inputs_embeds, attention_mask)
+        if effective_attention_mask is None and attention_mask is not None:
+            if not bool(attention_mask[:, -inputs_embeds.shape[1] :].bool().all()):
+                # The single-row path feeds every token to the MXQ; a padded one would take a KV slot and a position.
+                raise ValueError("A padded attention_mask needs max_batch_size > 1; pass the prompt without padding.")
         if use_cache and past_key_values is None:
             past_key_values = self._get_cache("", max(1, int(self.config.max_batch_size)), 0)
         if cache_position is None:
