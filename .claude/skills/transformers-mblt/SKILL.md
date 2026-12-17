@@ -152,11 +152,12 @@ description: >-
   Qwen3.5 and fails on a sequence started without a reset; keep greedy output equal to upstream.
   Its temporary `vision_output_r1_path` transforms raw vision outputs only; keep text offline-rotated and leave the
   opt-in unset for already-folded vision (see the API reference's Qwen3.5 section).
-- Gemma 4 contract (`models/gemma4`, text only): the language MXQ takes the scaled token embeddings and then the
-  scaled per-layer embeddings (PLE), layer-major `(layers, S, ple)` or flat `(1, S, layers * ple)`;
-  `_uses_header_ple_layout` reads the layout off the MXQ. Scale in float32 after the lookup and keep the tables under
-  the upstream names (`embed_tokens`, `embed_tokens_per_layer`). The MXQ returns raw logits, so
-  `final_logit_softcapping` is applied on the host and padded `-inf` rows must stay `-inf`.
+- Gemma 4 contract (`models/gemma4`, text only): the language MXQ takes the token embeddings and then the
+  per-layer embeddings (PLE), layer-major `(layers, S, ple)` only; `_check_mxq_inputs` refuses other inputs at launch.
+  Releases store both tables pre-multiplied by `sqrt(hidden_size)` / `sqrt(hidden_size_per_layer_input)` under the
+  upstream names (`embed_tokens`, `embed_tokens_per_layer`), so the host only looks rows up. Both inputs go through
+  `llm_forward` with a `pack_extra_inputs` hook. The MXQ returns raw logits, so `final_logit_softcapping` is applied
+  on the host and padded `-inf` rows must stay `-inf`.
   `tests/transformers/text_generation/test_gemma4.py` computes the MXQ with a tiny upstream Gemma 4; keep logits and
   greedy output equal to upstream.
 - Mixture-of-Experts contract (Qwen3-MoE): `MobilintMixtureOfExpertsConfigMixin` /
