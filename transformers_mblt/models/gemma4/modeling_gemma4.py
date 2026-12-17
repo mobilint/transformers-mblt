@@ -159,9 +159,15 @@ class MobilintGemma4ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
         per_layer_inputs = per_layer_inputs.reshape(*inputs_embeds.shape[:2], self.num_ple_layers, self.ple_size)
 
         effective_attention_mask = self.resolve_batched_attention_mask(inputs_embeds, attention_mask)
-        if effective_attention_mask is None and attention_mask is not None:
-            if not bool(attention_mask[:, -inputs_embeds.shape[1] :].bool().all()):
-                # The single-row path feeds every token to the MXQ; a padded one would take a KV slot and a position.
+        if effective_attention_mask is None:
+            # The single-row path runs one sequence and feeds every token of it to the MXQ.
+            if inputs_embeds.shape[0] != 1:
+                raise ValueError(
+                    f"Got a batch of {inputs_embeds.shape[0]} sequences on a model loaded with max_batch_size=1. "
+                    "Load the model with max_batch_size >= the batch size."
+                )
+            if attention_mask is not None and not bool(attention_mask[:, -inputs_embeds.shape[1] :].bool().all()):
+                # A padded token would take a KV slot and a position.
                 raise ValueError("A padded attention_mask needs max_batch_size > 1; pass the prompt without padding.")
         if use_cache and past_key_values is None:
             past_key_values = self._get_cache("", max(1, int(self.config.max_batch_size)), 0)

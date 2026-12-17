@@ -250,6 +250,17 @@ def test_single_row_refuses_a_padded_mask_before_inference(tmp_path) -> None:
 
 
 @pytest.mark.usefixtures("no_npu")
+@pytest.mark.parametrize("with_mask", [False, True], ids=["no-mask", "all-ones-mask"])
+def test_single_row_refuses_several_rows(tmp_path, with_mask: bool) -> None:
+    model, (mxq,) = _load(tmp_path, _reference())
+    rows = torch.cat([PROMPT, PROMPT])
+    mask = torch.ones_like(rows) if with_mask else None
+    with pytest.raises(ValueError, match="batch of 2 sequences on a model loaded with max_batch_size=1"):
+        model(input_ids=rows, attention_mask=mask)
+    assert mxq.calls == []
+
+
+@pytest.mark.usefixtures("no_npu")
 def test_batched_generation_routes_each_rows_per_layer_inputs(tmp_path) -> None:
     reference = _reference()
     short = PROMPT[:, :9]
