@@ -79,7 +79,8 @@ class MobilintGemma4ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
         hidden_size = int(self.config.hidden_size)
         if (
             len(shapes) != 2
-            or shapes[0][-1] != hidden_size
+            or len(shapes[0]) != 3
+            or (shapes[0][0], shapes[0][-1]) != (1, hidden_size)
             or len(shapes[1]) != 3
             or (shapes[1][0], shapes[1][-1]) != (self.num_ple_layers, self.ple_size)
         ):

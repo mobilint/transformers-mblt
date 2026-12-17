@@ -282,8 +282,10 @@ def test_batched_generation_routes_each_rows_per_layer_inputs(tmp_path) -> None:
         [(1, -1, HIDDEN), (1, -1, LAYERS * PLE)],
         [(1, -1, HIDDEN), (LAYERS + 1, -1, PLE)],
         [(1, -1, HIDDEN), (LAYERS, -1, PLE + 1)],
+        [(HIDDEN,), (LAYERS, -1, PLE)],
+        [(2, -1, HIDDEN), (LAYERS, -1, PLE)],
     ],
-    ids=["one-input", "flat-per-layer", "other-layer-count", "other-ple-width"],
+    ids=["one-input", "flat-per-layer", "other-layer-count", "other-ple-width", "token-rank-1", "token-leading-2"],
 )
 def test_launch_refuses_an_mxq_with_other_inputs(tmp_path, shapes) -> None:
     model, (mxq,) = _load(tmp_path, _reference())
