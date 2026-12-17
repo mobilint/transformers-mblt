@@ -4,10 +4,8 @@
 batch row to its owning slot (multi-slot routing for ``N > 1``). Most cases here use
 ``K == 1`` fakes to keep the routing visible. These tests verify the routing decisions
 inside :meth:`MobilintModelMixin._llm_forward_batch` without booting an NPU.
-They build the backends directly: a real model load refuses ``max_batch_size > 1``
-on a non-batch LLM MXQ (``modeling_utils.create_npu_backend``). ``N > 1`` reaches
-this path through an explicit multiple of a batched ``K``, an MXQ without KV caches,
-or caches that disagree on ``num_batches``.
+They build the backends directly. A ``K == 1`` slot runs its row as a single
+sequence (``infer(inputs, None, cache_size)``), not through ``BatchParam``.
 
 * When the backend exposes ``N == 2`` Models and the cache is a
   ``MobilintCache([m0, m1], per_model_batch=1)`` (aggregate ``batch_size == 2``),
@@ -116,14 +114,10 @@ def test_multi_model_dispatch_routes_each_row_to_its_owning_model() -> None:
         attention_mask=attention_mask,
     )
 
-    # Each Model observed exactly one batched infer for its owned row.
-    assert len(m0.calls) == 1 and "batch" in m0.calls[0]
-    assert len(m1.calls) == 1 and "batch" in m1.calls[0]
-    # BatchParam.cache_id is the LOCAL slot id inside the owning Model
-    # (0..k_per_model-1), NOT the flat batch row: N=2 K=1 flattens as
-    # row 0 -> (m0, 0) and row 1 -> (m1, 0).
-    assert m0.calls[0]["batch"] == [(0, 3, 0)]
-    assert m1.calls[0]["batch"] == [(0, 3, 0)]
+    # Each Model ran its owned row as one single-sequence infer: a non-batch (K=1) MXQ ignores
+    # BatchParam.cache_size, so the dispatcher passes the row's cache_size directly.
+    assert m0.calls == [{"shape": (1, 1, 3, 4), "cache_size": 0}]
+    assert m1.calls == [{"shape": (1, 1, 3, 4), "cache_size": 0}]
     # Output preserves caller row order.
     assert logits.shape == (2, 1, 5)
 
@@ -151,24 +145,21 @@ def test_multi_model_dispatch_routes_each_row_to_its_owning_model_without_cache(
         attention_mask=attention_mask,
     )
 
-    # Row 0 -> (m0, local 0), row 1 -> (m1, local 0) via divmod(row, K=1).
-    assert len(m0.calls) == 1 and "batch" in m0.calls[0]
-    assert len(m1.calls) == 1 and "batch" in m1.calls[0]
-    assert m0.calls[0]["batch"] == [(0, 3, 0)]
-    assert m1.calls[0]["batch"] == [(0, 3, 0)]
+    # Row 0 -> m0, row 1 -> m1 via divmod(row, K=1), each as a single-sequence infer.
+    assert m0.calls == [{"shape": (1, 1, 3, 4), "cache_size": 0}]
+    assert m1.calls == [{"shape": (1, 1, 3, 4), "cache_size": 0}]
     assert logits.shape == (2, 1, 5)
 
 
 def test_multi_model_dispatch_preserves_row_order_when_rows_map_to_reverse_models() -> None:
     """Cache ``slot_of`` routing must survive re-ordering across worker threads."""
-    m0 = StaticLastOnlyMxq(vocab_size=3, max_width=4)
-    m1 = StaticLastOnlyMxq(vocab_size=3, max_width=4)
+    m0 = StaticLastOnlyMxq(vocab_size=3, max_width=4, single_offset=0.0)
+    m1 = StaticLastOnlyMxq(vocab_size=3, max_width=4, single_offset=100.0)
     model = _make_multi_slot_model([m0, m1])
     cache = MobilintCache([m0, m1], per_model_batch=1)
 
-    # Deliberately differentiate the two rows so a swap would be visible in
-    # the returned logits. ``StaticLastOnlyMxq`` encodes cache_id + a
-    # monotonically-increasing per-model counter into every output row.
+    # The two Models answer with different values (``single_offset`` plus the cache_size, 0 here), so a
+    # swap of rows across worker threads would be visible in the returned logits.
     inputs_embeds = torch.tensor(
         [
             [[1.0, 0.0, 0.0, 0.0]],
@@ -185,12 +176,9 @@ def test_multi_model_dispatch_preserves_row_order_when_rows_map_to_reverse_model
         attention_mask=attention_mask,
     )
 
-    # StaticLastOnlyMxq fills each row with ``cache_id * 100 + counter``.
-    # Both Models saw cache_id=0 in their first (and only) call, so row 0
-    # (from m0) should carry value 1 and row 1 (from m1) should carry value 1.
     assert logits.shape == (2, 1, 3)
-    assert torch.equal(logits[0, 0], torch.full((3,), 1.0))
-    assert torch.equal(logits[1, 0], torch.full((3,), 1.0))
+    assert torch.equal(logits[0, 0], torch.full((3,), 0.0))  # from m0
+    assert torch.equal(logits[1, 0], torch.full((3,), 100.0))  # from m1
 
 
 def test_single_model_batch_2_stays_on_slot_zero() -> None:

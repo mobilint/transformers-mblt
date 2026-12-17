@@ -533,8 +533,7 @@ def test_post_launch_accepts_k_eq_1_under_non_single_core_mode_regression(monkey
     The pre-launch config fallback used to mishandle this: a ``K == 1`` release
     with ``config.max_batch_size = 8`` was treated as batched and rejected for
     ``global4``. Post-launch the true ``k_per_model = 1`` classifies the
-    artifact correctly. (The model load itself refuses ``--batch-size 8`` on a
-    non-batch LLM MXQ; this guard must still not misfire.)
+    artifact correctly.
     """
     _stub_autoconfig(monkeypatch, _StubConfig(max_batch_size=8))
 

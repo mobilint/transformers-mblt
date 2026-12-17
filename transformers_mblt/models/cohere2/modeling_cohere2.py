@@ -15,6 +15,7 @@ from .configuration_cohere2 import MobilintCohere2Config
 logger = logging.get_logger(__name__)
 
 class MobilintCohere2ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
+    _non_batch_copies = True  # batched forward runs through the shared dispatcher
     config: MobilintCohere2Config
     base_model_prefix = "model"
 

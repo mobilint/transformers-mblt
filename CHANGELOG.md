@@ -57,15 +57,23 @@
 - `max_batch_size` of an LLM MXQ (one with KV cache layers) now comes from the MXQ: the first model load reads the
   compiled batch size `K` (cache `num_batches`) and uses it in place of the `config.json` value, logging a warning
   when they differ. A value passed to `from_pretrained` (or `text_` / `base_`-prefixed, or TPS `--batch-size`) must be
-  at most `K` or a multiple of `K`; a non-batch MXQ (`K == 1`) raises `ValueError` for anything above `1` instead of
-  loading one model per row, whose batched decode returned wrong tokens because `qbruntime.BatchParam` needs a cache
-  compiled with a batch axis. MXQs without KV cache layers (vision encoders, embedders) keep the requested value.
+  at most `K` or a multiple of `K`. MXQs without KV cache layers (vision encoders, embedders) keep the requested value.
   Only a keyword argument counts as passed; a value set on a config object or saved by `save_pretrained` is replaced by
   `K`. Loading more than one copy now loads (and logs) the MXQ once more at startup, after a one-copy load reads `K`.
 - `MobilintMixtureOfExpertsConfigMixin.max_batch_size` records the compiled batch capacity (`1` for a release of
   individual MXQs) instead of rejecting values above `1`; the runtime rejects a batch larger than the loaded
   release's capacity. `MobilintMixtureOfExpertsGenerationMixin._require_single_batch` is kept as an alias of
   `_require_batch_size`.
+
+### Fixed
+
+- A non-batch LLM MXQ (`K == 1`) loaded with `max_batch_size=N` now decodes correctly: each of the `N` copies runs its
+  sequence as a single `infer(..., cache_size)` call. The multi-slot dispatcher used to pass `qbruntime.BatchParam`,
+  whose `cache_size` such an MXQ ignores, so every decode step restarted the sequence. `create_npu_backend` therefore
+  accepts `max_batch_size=N` on a `K == 1` MXQ for the plain LLMs whose batched forward runs through that dispatcher
+  (Llama, Qwen2, Qwen3, EXAONE, EXAONE 4.0, Cohere2, Gemma 4). Other decoders still need a batch-compiled MXQ for
+  more than `1`, and decoders that run on one MXQ (Whisper, Qwen3-ASR, BLIP text, LFM2-Audio backbone) refuse a value
+  above `K` at load.
 
 ## 0.8.0
 

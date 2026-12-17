@@ -770,7 +770,7 @@ def _filter_text_targets_by_batch_mode(
     admitted under the ``batch`` filter so a mixed Mobilint-vs-GPU sweep can share
     one CLI. Outside ``--original-models`` the relaxation must not fire, otherwise
     non-batch Mobilint MXQs (``K == 1``) would be loaded with ``override_batch_size``,
-    which the model load refuses for an LLM MXQ. In all cases ``override_batch_size`` becomes the
+    one copy of the MXQ per row. In all cases ``override_batch_size`` becomes the
     effective input batch dim for admitted targets, and it is later gated to Mobilint
     targets when it is forwarded as a backend ``max_batch_size`` kwarg.
 

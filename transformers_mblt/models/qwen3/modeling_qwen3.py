@@ -15,6 +15,7 @@ from .configuration_qwen3 import MobilintQwen3Config
 logger = logging.get_logger(__name__)
 
 class MobilintQwen3ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
+    _non_batch_copies = True  # batched forward runs through the shared dispatcher
     config: MobilintQwen3Config
     base_model_prefix = "model"
 

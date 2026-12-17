@@ -740,10 +740,9 @@ The MXQ returns raw logits; `final_logit_softcapping` from `config.json` is appl
 `model.get_per_layer_inputs(ids)` return both, already scaled). Unlike upstream, `inputs_embeds` alone is rejected.
 `position_ids` is ignored, because RoPE is inside the MXQ.
 
-NPU runs so far cover `max_batch_size=1` only, on a Gemma 4 E2B language MXQ in `single`, `global4` and `global8`
-core modes. With `max_batch_size > 1` the same MXQ returned wrong tokens after the first one, so do not rely on
-batched generation yet. That MXQ is MXQv8, which qbruntime 1.5.0 cannot load (`No matching MXQ version`); it needs a
-newer qbruntime.
+NPU runs cover a Gemma 4 E2B language MXQ in `single`, `global4` and `global8` core modes. That MXQ has no batch axis,
+so `max_batch_size=N` loads it `N` times and runs one sequence on each copy. That MXQ is MXQv8, which qbruntime
+1.5.0 cannot load (`No matching MXQ version`); it needs a newer qbruntime.
 
 ### DFlash speculative decoding (Qwen3.5)
 
@@ -876,11 +875,16 @@ These are custom keyword parameters for Mobilint NPU execution (the compiled mod
   compiled batch size `K` (the cache `num_batches`; `16` for a Batch16 release, `1` otherwise) and uses it in place of
   the `config.json` value. A value passed to `from_pretrained` (or as `text_max_batch_size`, `base_max_batch_size`,
   and so on) must be at most `K`, which loads one copy of the MXQ, or a multiple of `K`, which loads
-  `max_batch_size / K` copies (spread over a `dev_no` list). A non-batch MXQ (`K == 1`) accepts only `1`: batched
-  decoding needs an MXQ compiled with a batch axis. Only a keyword argument counts as passed: a value set on a config
-  object (`config.max_batch_size = 32`) or saved into `config.json` by `save_pretrained` is replaced by `K` like any
-  `config.json` value. MXQs without KV cache layers, such as vision encoders, take the value as given and load that
-  many copies. Loading more than one copy reads the MXQ once more, because the first load (one copy) finds `K`.
+  `max_batch_size / K` copies (spread over a `dev_no` list). On a non-batch MXQ (`K == 1`) the plain LLMs (Llama,
+  Qwen2, Qwen3, EXAONE, EXAONE 4.0, Cohere2, Gemma 4) load one copy per sequence, and each copy runs its sequence
+  alone; other decoders need a batch-compiled MXQ for more than `1`. Decoders that run on one MXQ (the Whisper and
+  Qwen3-ASR decoders with their beam-search cache, the BLIP text decoder, and the LFM2-Audio backbone) accept at most
+  `K`.
+
+  Only a keyword argument counts as passed: a value set on a config object (`config.max_batch_size = 32`) or saved
+  into `config.json` by `save_pretrained` is replaced by `K` like any `config.json` value. MXQs without KV cache
+  layers, such as vision encoders, take the value as given and load that many copies. Loading more than one copy
+  reads the MXQ once more, because the first load (one copy) finds `K`.
 
 - `core_mode` (`str`)
 

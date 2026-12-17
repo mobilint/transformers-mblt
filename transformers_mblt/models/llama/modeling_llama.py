@@ -16,6 +16,7 @@ logger = logging.get_logger(__name__)
 
 
 class MobilintLlamaForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
+    _non_batch_copies = True  # batched forward runs through the shared dispatcher
     config: MobilintLlamaConfig
     base_model_prefix = "model"
 

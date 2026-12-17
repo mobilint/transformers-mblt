@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import List, Literal, Optional, Tuple
 
 import numpy as np
@@ -17,6 +18,13 @@ import torch
 
 from transformers_mblt.utils import multi_slot_dispatch
 from transformers_mblt.utils.multi_slot_dispatch import MultiSlotDispatcher
+
+
+def _rows_of(chunk: np.ndarray, cache_size: int, batch_params):
+    """``batch_params``, or the one row a non-batch (``K == 1``) slot runs as a single sequence."""
+    if batch_params is not None:
+        return batch_params, True
+    return [SimpleNamespace(sequence_length=chunk.shape[-2], cache_size=cache_size, cache_id=0)], False
 
 
 class _StaticN1Mxq:
@@ -30,8 +38,9 @@ class _StaticN1Mxq:
     def get_model_output_shape(self):
         return [(1, 1, self.vocab_size)]
 
-    def infer(self, inputs, _extra, cache_size, batch_params):
+    def infer(self, inputs, _extra, cache_size, batch_params=None):
         chunk = np.asarray(inputs[0])
+        batch_params, batched = _rows_of(chunk, cache_size, batch_params)
         n_items = len(batch_params)
         payload = np.stack(
             [
@@ -49,6 +58,7 @@ class _StaticN1Mxq:
             {
                 "shape": tuple(chunk.shape),
                 "batch": [(p.cache_id, int(p.sequence_length), int(p.cache_size)) for p in batch_params],
+                "batch_params": batched,
             }
         )
         return [payload]
@@ -64,8 +74,9 @@ class _DynamicMxq:
     def get_model_output_shape(self):
         return [(1, -1, self.vocab_size)]
 
-    def infer(self, inputs, _extra, cache_size, batch_params):
+    def infer(self, inputs, _extra, cache_size, batch_params=None):
         chunk = np.asarray(inputs[0])
+        batch_params, batched = _rows_of(chunk, cache_size, batch_params)
         total_tokens = sum(int(p.sequence_length) for p in batch_params)
         rows: list[np.ndarray] = []
         for p in batch_params:
@@ -83,6 +94,7 @@ class _DynamicMxq:
             {
                 "shape": tuple(chunk.shape),
                 "batch": [(p.cache_id, int(p.sequence_length), int(p.cache_size)) for p in batch_params],
+                "batch_params": batched,
             }
         )
         return [flat]
@@ -317,11 +329,11 @@ def test_dispatch_waits_for_every_group_before_raising() -> None:
     finished: list[int] = []
 
     class _Failing(_StaticN1Mxq):
-        def infer(self, inputs, _extra, cache_size, batch_params):
+        def infer(self, inputs, _extra, cache_size, batch_params=None):
             raise RuntimeError("slot failed")
 
     class _Slow(_StaticN1Mxq):
-        def infer(self, inputs, _extra, cache_size, batch_params):
+        def infer(self, inputs, _extra, cache_size, batch_params=None):
             time.sleep(0.05)
             finished.append(1)
             return super().infer(inputs, _extra, cache_size, batch_params)
@@ -343,7 +355,7 @@ def test_dispatch_survives_concurrent_pool_growth_and_close() -> None:
     import threading
 
     class _Yielding(_StaticN1Mxq):
-        def infer(self, inputs, _extra, cache_size, batch_params):
+        def infer(self, inputs, _extra, cache_size, batch_params=None):
             time.sleep(0.001)
             return super().infer(inputs, _extra, cache_size, batch_params)
 
@@ -991,3 +1003,32 @@ def test_dispatch_cacheless_bypasses_topology_check() -> None:
             max_sequence_length=1,
         )
     assert "Cacheless batched dispatch exceeds backend capacity" in str(excinfo.value)
+
+
+def test_non_batch_slots_run_as_single_sequences_and_batched_slots_use_batch_params() -> None:
+    """A K=1 Model ignores ``BatchParam.cache_size``, so each of its rows runs with ``cache_size`` passed directly."""
+    ms = [_StaticN1Mxq(vocab_size=3, tag=1000.0 * i) for i in range(2)]
+    dispatcher = MultiSlotDispatcher(_MockBackend(ms, k_per_model=1))
+    dispatcher.dispatch(
+        cache_ids=[0, 1],
+        sequence_lengths=[1, 1],
+        cache_sizes=[7, 9],
+        inputs_embeds_chunks=[_make_embed(1), _make_embed(1)],
+        max_sequence_length=1,
+        past_key_values=_SlotRoutingCache(2),
+    )
+    assert [m.calls for m in ms] == [
+        [{"shape": (1, 1, 1, 4), "batch": [(0, 1, 7)], "batch_params": False}],
+        [{"shape": (1, 1, 1, 4), "batch": [(0, 1, 9)], "batch_params": False}],
+    ]
+
+    batched = _StaticN1Mxq(vocab_size=3)
+    dispatcher = MultiSlotDispatcher(_MockBackend([batched], k_per_model=2))
+    dispatcher.dispatch(
+        cache_ids=[0, 1],
+        sequence_lengths=[1, 1],
+        cache_sizes=[7, 9],
+        inputs_embeds_chunks=[_make_embed(1), _make_embed(1)],
+        max_sequence_length=1,
+    )
+    assert batched.calls == [{"shape": (1, 1, 2, 4), "batch": [(0, 1, 7), (1, 1, 9)], "batch_params": True}]
