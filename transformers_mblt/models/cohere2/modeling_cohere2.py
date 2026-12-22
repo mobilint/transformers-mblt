@@ -8,6 +8,7 @@ from transformers.processing_utils import Unpack
 from transformers.utils.generic import TransformersKwargs, logging
 
 from ...utils.cache_utils import MobilintCache
+from ...utils.embedding_utils import make_token_embedding
 from ...utils.generation_utils import MobilintGenerationMixin
 from ...utils.modeling_utils import MobilintModelMixin
 from .configuration_cohere2 import MobilintCohere2Config
@@ -22,7 +23,7 @@ class MobilintCohere2ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
     def __init__(self, config: MobilintCohere2Config, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         
-        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
+        self.embed_tokens = make_token_embedding(config)
         self.logit_scale = config.logit_scale
     
     def get_input_embeddings(self) -> nn.Module:

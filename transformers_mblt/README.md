@@ -1020,6 +1020,28 @@ To make it easier to test custom compiled models, we support overriding the inpu
   The tensor must match the model's input-embedding shape exactly; otherwise, loading will fail.
   The weights are copied into `model.get_input_embeddings().weight` (device/dtype are preserved).
 
+#### Offline INT8 token embeddings
+
+From the repository root, convert a local release into a **new** directory, then pass that directory to
+`from_pretrained` as usual:
+
+```bash
+python -m scripts.quantize_embeddings ./Qwen3-0.6B ./Qwen3-0.6B-int8
+```
+
+The source must contain a single floating-point embedding tensor in `model.safetensors` (F32, F16 or BF16), a
+`config.json` and the referenced MXQ. The converter uses the stored values widened to FP32. It preserves the
+weight key, writes signed INT8 rows, and records the MXQ input scales and zero points in
+`mblt_embedding_quantization`. It hard-links the MXQ when possible (treat both links as read-only), otherwise
+copies it. Keep the original release: conversion is lossy. Verify generation against the original on your target;
+rounding follows the AVX2 fused multiply-add path tested with qb Runtime 1.6.0 and can differ on other hosts.
+
+Supported wrappers: Qwen3, Qwen2, Llama, EXAONE, EXAONE 4 and Cohere2 text decoders with one sequence, one MXQ
+variant, one dynamic-width input and native signed INT8 support. Batch, multimodal releases and `embedding_weight`
+overrides are not supported. The loader checks quantization against the selected MXQ before launch. Lookups return
+INT8 rows; the model and final logits remain FP32. Explicit floating-point `inputs_embeds` use ordinary runtime
+scaling. This saves 75% of the **table** bytes versus FP32, not 75% of total model memory.
+
 #### npu_prefill_chunk_size
 
 - `npu_prefill_chunk_size` (`int`)
@@ -1034,7 +1056,7 @@ To make it easier to test custom compiled models, we support overriding the inpu
   up with their own `core_mode`, so one per-core-mode mapping can serve a `global4` base and a `single`
   draft. The former `eagle3_npu_chunk_size` field is no longer read.
 
-For single-sequence generation with multiple CPU-side chunks, the shared decoder can prepare the next chunk in a
+For floating-point single-sequence generation with multiple CPU-side chunks, the shared decoder can prepare the next chunk in a
 second host buffer while the NPU processes the current one. Plain causal LMs look up only the current and next
 embedding rows. Vision-language models can reuse the same pipeline with already merged embeddings. Inference and KV
 updates stay in order. The LM head still runs and writes its buffer for each chunk; the host unpacks only the last
@@ -1042,6 +1064,10 @@ logits. This requires a single-variant MXQ with dynamic-width HWC inputs and one
 single-chunk and multi-position logits requests use the normal path. Set `MBLT_PIPELINE_PREFILL=0` to compare with
 serial execution. In pipeline mode, NPU timing counts `infer_buffer` calls, not concurrent CPU preparation; compare
 wall-clock TTFT and prefill TPS across modes.
+
+With an INT8 table the same switch controls one-chunk lookup ahead. Signed INT8 reposition stays inside inference.
+The decoder requests native intermediate outputs where available and uses `infer_to_float` for the final logits.
+The LM head and output transfer still run. Lookup overlap alone may not outweigh thread overhead.
 
 #### EAGLE-3 tree settings
 

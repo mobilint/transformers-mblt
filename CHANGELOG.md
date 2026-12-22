@@ -4,6 +4,9 @@
 
 ### Added
 
+- Add `python -m scripts.quantize_embeddings SOURCE DESTINATION` for compatible single-sequence causal LMs.
+  The local release stores a frozen INT8 token table, validates its scales against the MXQ at load time and
+  returns floating-point logits without scaling the embedding rows again.
 - Overlap input preparation and reposition for the next prefill chunk with the current inference on compatible
   single-sequence text and vision-language MXQs. Set `MBLT_PIPELINE_PREFILL=0` to use serial inference.
 

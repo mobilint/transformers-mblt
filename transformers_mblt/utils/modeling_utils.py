@@ -22,6 +22,7 @@ from .configuration_utils import (
     MobilintEncoderDecoderConfigMixin,
     MobilintMixtureOfExpertsConfigMixin,
 )
+from .embedding_utils import TEXT_MODEL_TYPES, embedding_spec
 from .moe_utils import MobilintMixtureOfExpertsNPUBackend
 from .multi_slot_dispatch import GroupedRows
 from .prefill_utils import pipeline_prefill
@@ -229,8 +230,25 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             )
         else:
             self.npu_backend.create()
+        spec = getattr(config, "mblt_embedding_quantization", None)
+        if spec is not None:
+            try:
+                if config.model_type not in TEXT_MODEL_TYPES or self.npu_backend.max_batch_size != 1:
+                    raise ValueError("INT8 embedding releases require a supported single-sequence text decoder.")
+                if spec != embedding_spec(self.get_mxq_model(), config.hidden_size):
+                    raise ValueError("Embedding quantization differs from the loaded MXQ. Reconvert with this MXQ.")
+            except BaseException:
+                self.npu_backend.dispose()
+                raise
         if not no_launch:
             self.launch()
+
+    @property
+    def dtype(self) -> torch.dtype:
+        # HF cannot infer a floating dtype from a model whose only parameter is the INT8 table.
+        if getattr(self.config, "mblt_embedding_quantization", None) is not None:
+            return torch.float32
+        return super().dtype
 
     def _resolve_npu_backend(self) -> MobilintNPUBackend:
         """Return the backend this model runs on; the config's ``{npu_backend_prefix}npu_backend`` by default."""
@@ -243,7 +261,11 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
 
         model = super().from_pretrained(pretrained_model_name_or_path, *model_args, **kwargs)
 
-        if embedding_weight_path:
+        if getattr(model.config, "mblt_embedding_quantization", None) is not None:
+            if embedding_weight_path or model.get_input_embeddings().weight.dtype != torch.int8:
+                model.dispose()
+                raise ValueError("INT8 releases require the matching integer table; do not override embedding_weight.")
+        elif embedding_weight_path:
             cls._inject_custom_embeddings(model, embedding_weight_path)
 
         if hasattr(model, "npu_backend"):
@@ -977,6 +999,11 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
 
         if (inputs_embeds is None) == (input_ids is None):
             raise ValueError("Provide exactly one of input_ids and inputs_embeds for text inference.")
+        source = inputs_embeds if inputs_embeds is not None else input_ids
+        assert source is not None
+        int8_table = getattr(self.config, "mblt_embedding_quantization", None) is not None
+        if int8_table and (attention_mask is not None or source.shape[0] != 1):
+            raise ValueError("INT8 token embeddings support a single sequence only.")
         if attention_mask is not None:
             self._validate_batch_cache(past_key_values, attention_mask.shape[0])
             if inputs_embeds is None:
@@ -991,9 +1018,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
                 pack_extra_inputs=pack_extra_inputs,
             )
 
-        source = inputs_embeds if inputs_embeds is not None else input_ids
-        assert source is not None
         seq_len = source.shape[-2] if inputs_embeds is not None else source.shape[-1]
+        # Explicit float inputs still need ordinary runtime scaling, even with an INT8 token table.
+        quantized = int8_table and (inputs_embeds is None or inputs_embeds.dtype == torch.int8)
+        input_dtype = torch.int8 if quantized else torch.float32
         self._bind_single_slot_cache(past_key_values)
         # KV binding is to slot 0 even inside a use_mxq_model context for auxiliary towers.
         slots = getattr(self.npu_backend, "mxq_models", None)
@@ -1006,7 +1034,9 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
                 rows = self.get_input_embeddings()(source[:, start:end])
             else:
                 rows = inputs_embeds[..., start:end, :]
-            chunk = rows.detach().to(device="cpu", dtype=torch.float32).numpy()
+            if quantized and rows.dtype != torch.int8:
+                raise ValueError("Expected prequantized INT8 token rows.")
+            chunk = rows.detach().to(device="cpu", dtype=input_dtype).numpy()
             if expand_dims and chunk.ndim == 3:
                 chunk = np.expand_dims(chunk, 1)
             infer_inputs = [chunk]
@@ -1034,11 +1064,11 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             and os.getenv("MBLT_PIPELINE_PREFILL", "1") != "0"
         ):
             result = pipeline_prefill(
-                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance
+                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance, quantized
             )
             if result is not None:
                 dtype = inputs_embeds.dtype if inputs_embeds is not None else self.get_input_embeddings().weight.dtype
-                logits = torch.tensor(result, dtype=dtype, device=source.device)
+                logits = torch.tensor(result, dtype=torch.float32 if quantized else dtype, device=source.device)
                 return logits if expand_dims else logits.squeeze(0)
 
         # Keep eager lookup for batch, decode and arbitrary selectors (which can issue one infer per token).
@@ -1049,7 +1079,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             infer_inputs = prepare(start, end)
             cache_size = start if past_key_values is None else past_key_values.get_seq_length()
             before = time.perf_counter() if count_npu_time else 0.0
-            result = mxq_model.infer(infer_inputs, None, cache_size)
+            if quantized:
+                result = mxq_model.infer_to_float(infer_inputs, cache_size=cache_size)
+            else:
+                result = mxq_model.infer(infer_inputs, None, cache_size)
             if result is None:
                 raise RuntimeError("Text MXQ inference returned None.")
             advance(start, end, time.perf_counter() - before if count_npu_time else 0.0)
@@ -1060,7 +1093,7 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             seq_len=seq_len,
             npu_prefill_chunk_size=resolved_npu_prefill_chunk_size,
             logits_to_keep=logits_to_keep,
-            dtype=inputs_embeds.dtype,
+            dtype=torch.float32 if quantized else inputs_embeds.dtype,
             device=inputs_embeds.device,
         )
         return logits.squeeze(0)
