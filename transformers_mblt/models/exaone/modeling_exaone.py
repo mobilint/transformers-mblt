@@ -10,6 +10,7 @@ from transformers.models.auto.modeling_auto import AutoModel, AutoModelForCausal
 from transformers.utils.generic import logging
 
 from ...utils.cache_utils import MobilintCache
+from ...utils.embedding_utils import make_token_embedding
 from ...utils.generation_utils import MobilintGenerationMixin
 from ...utils.modeling_utils import MobilintModelMixin
 from .configuration_exaone import MobilintExaoneConfig
@@ -24,7 +25,7 @@ class MobilintExaoneForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
     def __init__(self, config: MobilintExaoneConfig, *args, **kwargs):
         super().__init__(config, *args, **kwargs)
         
-        self.wte = nn.Embedding(config.vocab_size, config.hidden_size, self.config.pad_token_id)
+        self.wte = make_token_embedding(config)
     
     def get_input_embeddings(self) -> nn.Module:
         return self.wte
@@ -89,8 +90,8 @@ class MobilintExaoneForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
             loss_fct = CrossEntropyLoss()
             loss = loss_fct(shift_logits.view(-1, shift_logits.size(-1)), shift_labels.view(-1))
 
-            lm_logits = lm_logits.to(self.wte.weight.dtype)
-            loss = loss.to(self.wte.weight.dtype)
+            lm_logits = lm_logits.to(self.dtype)
+            loss = loss.to(self.dtype)
 
         if not return_dict:
             model_output: tuple[MobilintCache] = tuple(v for v in [None, past_key_values, None, None] if v is not None)
