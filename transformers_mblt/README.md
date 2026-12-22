@@ -1034,6 +1034,15 @@ To make it easier to test custom compiled models, we support overriding the inpu
   up with their own `core_mode`, so one per-core-mode mapping can serve a `global4` base and a `single`
   draft. The former `eagle3_npu_chunk_size` field is no longer read.
 
+For single-sequence generation with multiple CPU-side chunks, the shared decoder can prepare the next chunk in a
+second host buffer while the NPU processes the current one. Plain causal LMs look up only the current and next
+embedding rows. Vision-language models can reuse the same pipeline with already merged embeddings. Inference and KV
+updates stay in order. The LM head still runs and writes its buffer for each chunk; the host unpacks only the last
+logits. This requires a single-variant MXQ with dynamic-width HWC inputs and one fixed last-token output. Batch,
+single-chunk and multi-position logits requests use the normal path. Set `MBLT_PIPELINE_PREFILL=0` to compare with
+serial execution. In pipeline mode, NPU timing counts `infer_buffer` calls, not concurrent CPU preparation; compare
+wall-clock TTFT and prefill TPS across modes.
+
 #### EAGLE-3 tree settings
 
 - `num_assistant_tokens`, `eagle3_tree_depth`, `eagle3_tree_top_k` (`int`)

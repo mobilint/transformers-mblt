@@ -1130,7 +1130,7 @@ class MobilintQwen3VLTextModel(MobilintModelMixin, MobilintGenerationMixin, Mobi
         #     - 3-input ``[inputs_embeds (1,-1,H), deepstack (num_layers,-1,H),
         #       rope (1,-1,peSize)]`` — dynamic: rope table produced by
         #       :class:`MobilintQwen3VLRotaryEmbedding` and threaded through
-        #       ``_do_infer``. Used by the 8B W8 build shipped on HF Hub.
+        #       the single-row extras packer. Used by the 8B W8 build shipped on HF Hub.
         #     - 4-input ``[inputs_embeds, deepstack_0, deepstack_1,
         #       deepstack_2]`` — split/static.
         #     - 5-input ``[inputs_embeds, deepstack_0, deepstack_1,
@@ -1442,14 +1442,10 @@ class MobilintQwen3VLTextModel(MobilintModelMixin, MobilintGenerationMixin, Mobi
         if past_key_values is not None and not isinstance(past_key_values, MobilintDeepStackCache):
             raise TypeError("Qwen3-VL text decoding requires MobilintDeepStackCache.")
 
-        # Reset the NPU timing accumulator before either dispatch so the
-        # batched path's `_run_batch_infer` (in the shared helper) does not
-        # trip its `self.npu_time is not None` assertion. Base LLM does the
-        # same reset up front — mirror that here so the batched deepstack
-        # path is symmetric with the single-batch fallback below.
-        self.npu_time = 0.0 if count_npu_time else None
-
         if attention_mask is not None:
+            # The batched path reads ``self.npu_time`` in the shared helper's ``_run_batch_infer``, so reset it
+            # here; the single-row path below resets it inside the shared ``llm_forward``.
+            self.npu_time = 0.0 if count_npu_time else None
             self._validate_batch_cache(past_key_values, attention_mask.shape[0])
             return self._llm_forward_batch_deepstack(
                 inputs_embeds=inputs_embeds,
@@ -1479,89 +1475,65 @@ class MobilintQwen3VLTextModel(MobilintModelMixin, MobilintGenerationMixin, Mobi
         if past_key_values is not None:
             past_key_values.set_deepstack_tensor(deepstack_tensor)
 
-        inputs_np = inputs_embeds.type(torch.float32).cpu().numpy()
-        seq_len = int(inputs_np.shape[1])
-
-        resolved_npu_prefill_chunk_size = self.resolve_npu_prefill_chunk_size(npu_prefill_chunk_size)
-
-        self._bind_single_slot_cache(past_key_values)
-        mxq_model = self.get_mxq_model()
-
-        def _do_infer(start_index: int, end_index: int) -> np.ndarray:
-            # See modeling_utils.llm_forward._do_infer: without a caller cache,
-            # start_index is the running "processed so far" count within this
-            # call, so use it as the KV cache_size — otherwise Path 3's prefix
-            # walks would pass 0 to every chunk and the size-1 kept-position
-            # captures would see no left context.
-            cache_size = (
-                past_key_values.get_seq_length() if past_key_values is not None else start_index
-            )
-            inputs_chunk = inputs_np[:, start_index:end_index, :]
+        def _pack_single_row_extras(
+            *,
+            chunk_start: int,
+            sequence_lengths_chunks: list[int],
+            cache_ids: list[int],
+        ) -> list[np.ndarray]:
+            # Non-batch (``max_batch_size == 1``) builds support bundled and
+            # split deepstack MXQ layouts, packed after ``inputs_embeds``:
+            #   * 2-input ``[inputs, deepstack]`` - legacy/static: MRoPE baked
+            #     into the compiled model, no rope tensor is fed.
+            #   * 3-input ``[inputs, deepstack, rope]`` - dynamic: rope threaded
+            #     externally as ``(1, seq, peSize)`` after deepstack.
+            #   * 4-input ``[inputs, deepstack_0, deepstack_1, deepstack_2]`` -
+            #     split/static.
+            #   * 5-input ``[inputs, deepstack_0, deepstack_1, deepstack_2,
+            #     rope]`` - split/dynamic.
+            # The non-batch order differs from the batched build's ``[inputs,
+            # rope, deepstack]`` (see ``_llm_forward_batch_deepstack``); each
+            # dispatch honors its compiled signature.
+            chunk_end = chunk_start + sequence_lengths_chunks[0]
             if past_key_values is None:
-                deepstack_chunk = deepstack_tensor[:, start_index:end_index, :].to(dtype=torch.float32).cpu().numpy()
+                deepstack_chunk = deepstack_tensor[:, chunk_start:chunk_end, :].to(dtype=torch.float32).cpu().numpy()
             else:
                 deepstack_chunk = past_key_values.get_deepstack_chunk(
-                    start_index,
-                    end_index,
+                    chunk_start,
+                    chunk_end,
                     device=inputs_embeds.device,
                     dtype=torch.float32,
                 ).cpu().numpy()
 
-            # Non-batch (``max_batch_size == 1``) builds support bundled and
-            # split deepstack MXQ layouts:
-            #   * 2-input ``[inputs, deepstack]`` — legacy/static: MRoPE baked
-            #     into the compiled model, no rope tensor is fed.
-            #   * 3-input ``[inputs, deepstack, rope]`` — dynamic: rope threaded
-            #     externally as ``(1, seq, peSize)`` after deepstack.
-            #   * 4-input ``[inputs, deepstack_0, deepstack_1, deepstack_2]`` —
-            #     split/static.
-            #   * 5-input ``[inputs, deepstack_0, deepstack_1, deepstack_2,
-            #     rope]`` — split/dynamic.
-            # The non-batch order differs from the batched build's ``[inputs,
-            # rope, deepstack]`` (see ``_llm_forward_batch_deepstack``); each
-            # dispatch honors its compiled signature.
-            infer_inputs = [inputs_chunk]
+            extras: list[np.ndarray] = []
             if self._uses_split_deepstack_input:
-                infer_inputs.extend(
-                    deepstack_chunk[layer_idx : layer_idx + 1]
-                    for layer_idx in range(self.num_deepstack_layers)
+                extras.extend(
+                    deepstack_chunk[layer_idx : layer_idx + 1] for layer_idx in range(self.num_deepstack_layers)
                 )
             else:
-                infer_inputs.append(deepstack_chunk)
+                extras.append(deepstack_chunk)
             if self._uses_rope_input:
                 assert position_embeddings is not None, (
                     "position_embeddings must be provided for a Qwen3-VL text MXQ with a rope input."
                 )
-                infer_inputs.append(position_embeddings[:, start_index:end_index, :])
+                extras.append(position_embeddings[:, chunk_start:chunk_end, :])
+            return extras
 
-            if count_npu_time:
-                import time
-
-                t1 = time.perf_counter()
-                result = mxq_model.infer(infer_inputs, None, cache_size)
-                assert self.npu_time is not None
-                self.npu_time += time.perf_counter() - t1
-            else:
-                result = mxq_model.infer(infer_inputs, None, cache_size)
-
-            if result is None:
-                raise RuntimeError("Text MXQ inference returned None.")
-            if past_key_values is not None:
-                past_key_values.update_cache_position(cache_position[start_index:end_index])
-            return result[0]
-
-        # The 3-path dispatch (fast / dynamic-axis / fallback) lives in the
-        # shared helper so single-input and dual-input decoders stay in sync.
-        # Unlike the single-input caller, we keep the leading batch axis
-        # produced by ``do_infer``.
-        return self._run_chunked_logits_to_keep(
-            do_infer=_do_infer,
-            seq_len=seq_len,
-            npu_prefill_chunk_size=resolved_npu_prefill_chunk_size,
+        # The shared single-row pipeline owns chunking, ``logits_to_keep``, KV-cache accounting and NPU timing.
+        # The Qwen3-VL text MXQ takes rank-3 ``(1, seq, hidden)`` inputs, so keep ``expand_dims`` off. The shared
+        # call squeezes the leading batch axis like the single-input LLMs; restore it because this decoder's
+        # callers take ``(1, kept, vocab)``.
+        logits = super().llm_forward(
+            inputs_embeds,
+            past_key_values,
+            cache_position,
+            npu_prefill_chunk_size=npu_prefill_chunk_size,
+            count_npu_time=count_npu_time,
             logits_to_keep=logits_to_keep,
-            dtype=inputs_embeds.dtype,
-            device=inputs_embeds.device,
+            pack_extra_inputs=_pack_single_row_extras,
+            expand_dims=False,
         )
+        return logits.unsqueeze(0)
 
     def _build_deepstack_tensor(
         self,
