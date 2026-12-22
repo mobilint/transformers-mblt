@@ -1,7 +1,7 @@
 """Single-sequence prefill: prepare one chunk ahead without concurrent KV writes."""
 
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
 from typing import Callable, Optional
 
@@ -17,6 +17,7 @@ def pipeline_prefill(
     cache_size: int,
     prepare: Callable[[int, int], list[np.ndarray]],
     advance: Callable[[int, int, float], None],
+    get_worker: Callable[[], ThreadPoolExecutor],
 ) -> Optional[np.ndarray]:
     """Stage HWC inputs in alternating runtime buffers and unpack only the last output.
 
@@ -69,24 +70,29 @@ def pipeline_prefill(
             model.reposition_inputs(arrays, buffers, [[1, end - start, 1] for _ in shapes])
             return buffers, actual
 
-        # Join any outstanding preparation before releasing either slot, including on infer failure.
-        worker = stack.enter_context(ThreadPoolExecutor(max_workers=1))
         current = stage(0)
-        for start in range(0, seq_len, chunk_size):
-            end = min(start + chunk_size, seq_len)
-            pending = worker.submit(stage, end) if end < seq_len else None
-            buffers, actual = current
-            before = time.perf_counter()
-            try:
-                model.infer_buffer(buffers, output, actual, cache_size + start)
-            except qbruntime.QbRuntimeError as exc:
-                # infer_buffer rejects CPU-offloaded MXQs before execution. Never replay a completed chunk.
-                if start == 0 and "Model_DtypeMismatched" in str(exc):
-                    return None
-                raise
-            advance(start, end, time.perf_counter() - before)
+        worker = get_worker()
+        pending = None
+        try:
+            for start in range(0, seq_len, chunk_size):
+                end = min(start + chunk_size, seq_len)
+                pending = worker.submit(stage, end) if end < seq_len else None
+                buffers, actual = current
+                before = time.perf_counter()
+                try:
+                    model.infer_buffer(buffers, output, actual, cache_size + start)
+                except qbruntime.QbRuntimeError as exc:
+                    # CPU-offloaded MXQs reject infer_buffer before execution. Never replay a completed chunk.
+                    if start == 0 and "Model_DtypeMismatched" in str(exc):
+                        return None
+                    raise
+                advance(start, end, time.perf_counter() - before)
+                if pending is not None:
+                    current = pending.result()
+        finally:
+            # The worker outlives these slots. Drain lookahead on failure/fallback without masking the caller's error.
             if pending is not None:
-                current = pending.result()
+                wait([pending])
 
         # The MXQ still executes its LM head and writes the output buffer on every chunk.
         logits = np.empty(outputs[0], dtype=np.float32)

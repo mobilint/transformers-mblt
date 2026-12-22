@@ -5,7 +5,8 @@
 ### Added
 
 - Overlap input preparation and reposition for the next prefill chunk with the current inference on compatible
-  single-sequence text and vision-language MXQs. Set `MBLT_PIPELINE_PREFILL=0` to use serial inference.
+  single-sequence text and vision-language MXQs. Each decoder reuses one lazy worker until `dispose()`.
+  Set `MBLT_PIPELINE_PREFILL=0` to use serial inference.
 
 - Gemma 4 language model (`mobilint-gemma4_text`): `MobilintGemma4ForCausalLM` runs text generation on the language
   MXQ (qbcompiler `--part language`) of models such as `google/gemma-4-E2B-it`. The token embeddings and the

@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, Optional, Sequence, Union, cast
 
@@ -301,7 +302,17 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     def launch(self):
         self.npu_backend.launch()
 
+    _prefill_worker: Optional[ThreadPoolExecutor] = None
+
+    def _get_prefill_worker(self) -> ThreadPoolExecutor:
+        if self._prefill_worker is None:
+            self._prefill_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mblt-prefill")
+        return self._prefill_worker
+
     def dispose(self):
+        if self._prefill_worker is not None:
+            self._prefill_worker.shutdown(wait=True)
+            self._prefill_worker = None
         self.npu_backend.dispose()
 
     def get_mxq_model(self):
@@ -1034,11 +1045,13 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             and os.getenv("MBLT_PIPELINE_PREFILL", "1") != "0"
         ):
             result = pipeline_prefill(
-                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance
+                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance,
+                self._get_prefill_worker,
             )
             if result is not None:
                 dtype = inputs_embeds.dtype if inputs_embeds is not None else self.get_input_embeddings().weight.dtype
                 logits = torch.tensor(result, dtype=dtype, device=source.device)
+                # infer_buffer returns HWC, without the extra batch axis that infer adds for NHWC inputs.
                 return logits if expand_dims else logits.squeeze(0)
 
         # Keep eager lookup for batch, decode and arbitrary selectors (which can issue one infer per token).

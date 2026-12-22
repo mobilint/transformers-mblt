@@ -1036,8 +1036,10 @@ To make it easier to test custom compiled models, we support overriding the inpu
 
 For single-sequence generation with multiple CPU-side chunks, the shared decoder can prepare the next chunk in a
 second host buffer while the NPU processes the current one. Plain causal LMs look up only the current and next
-embedding rows. Vision-language models can reuse the same pipeline with already merged embeddings. Inference and KV
-updates stay in order. The LM head still runs and writes its buffer for each chunk; the host unpacks only the last
+embedding rows. Vision-language models can reuse the same pipeline with already merged embeddings. The decoder
+starts one worker on its first eligible prefill, reuses it across prompts and shuts it down on `dispose()`. Only
+host preparation runs on that worker; buffers belong to one forward call. Inference and KV updates stay in order.
+The LM head still runs and writes its buffer for each chunk; the host unpacks only the last
 logits. This requires a single-variant MXQ with dynamic-width HWC inputs and one fixed last-token output. Batch,
 single-chunk and multi-position logits requests use the normal path. Set `MBLT_PIPELINE_PREFILL=0` to compare with
 serial execution. In pipeline mode, NPU timing counts `infer_buffer` calls, not concurrent CPU preparation; compare
