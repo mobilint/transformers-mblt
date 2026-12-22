@@ -54,6 +54,12 @@ class BufferedMxq(StaticLastOnlyMxq):
         if start == 4:
             self.second_ready.set()
 
+    def infer(self, inputs, extra, cache_size):
+        # qbruntime preserves the optional leading batch axis in the ordinary infer result.
+        (logits,) = super().infer(inputs, extra, cache_size)
+        logits.fill(inputs[1].flat[-1])
+        return [logits[None] if inputs[0].ndim == 4 else logits]
+
     def infer_buffer(self, slot, output, shapes, cache_size):
         assert get_ident() == self.caller
         if not self.calls:
@@ -68,8 +74,9 @@ class BufferedMxq(StaticLastOnlyMxq):
         np.copyto(outputs[0], slot[0])
 
 
-def run(mxq, cache, *, fail=False):
-    model = make_model(mxq)
+def run(mxq, cache, *, fail=False, model=None, expand_dims=True):
+    if model is None:
+        model = make_model(mxq)
     ids = torch.arange(13).unsqueeze(0)
     embedding = torch.nn.Embedding.from_pretrained(ids.T.expand(-1, 2).float())
     model.get_input_embeddings = lambda: embedding
@@ -82,8 +89,20 @@ def run(mxq, cache, *, fail=False):
         end = chunk_start + sequence_lengths_chunks[0]
         return [ids[:, chunk_start:end, None].float().numpy()]
 
-    logits = model.llm_forward(None, cache, ids[0], 4, True, input_ids=ids, pack_extra_inputs=pack)
+    logits = model.llm_forward(
+        None, cache, ids[0], 4, True, input_ids=ids, pack_extra_inputs=pack, expand_dims=expand_dims
+    )
     return logits, lengths, model.npu_timing
+
+
+@pytest.mark.parametrize("expand_dims, shape", [(True, (1, 1, 5)), (False, (1, 5))])
+def test_serial_and_pipeline_logits_match(monkeypatch, expand_dims, shape):
+    monkeypatch.setenv("MBLT_PIPELINE_PREFILL", "0")
+    serial, _, _ = run(BufferedMxq(), None, expand_dims=expand_dims)
+    monkeypatch.setenv("MBLT_PIPELINE_PREFILL", "1")
+    pipelined, _, _ = run(BufferedMxq(), None, expand_dims=expand_dims)
+    assert serial.shape == pipelined.shape == shape
+    torch.testing.assert_close(pipelined, serial)
 
 
 @pytest.mark.parametrize("cached", [False, True])
@@ -114,9 +133,75 @@ def test_worker_failure_does_not_advance_failed_chunk_or_leak_buffers(monkeypatc
     assert len(seen) == 8 and not mxq.pending and not mxq.unpacked
 
 
+def test_worker_reused_until_dispose(monkeypatch):
+    monkeypatch.setenv("MBLT_PIPELINE_PREFILL", "1")
+    mxq = BufferedMxq()
+    model = make_model(mxq)
+    monkeypatch.setattr(model.npu_backend, "dispose", lambda: None, raising=False)
+    assert model._prefill_worker is None
+    run(mxq, None, model=model)
+    worker = model._prefill_worker
+    assert worker is not None
+    run(mxq, None, model=model)
+    assert model._prefill_worker is worker and not mxq.pending
+    model.dispose()
+    assert model._prefill_worker is None
+    with pytest.raises(RuntimeError, match="shutdown"):
+        worker.submit(get_ident)
+    run(mxq, None, model=model)
+    assert model._prefill_worker is not worker
+    model.dispose()
+
+
+def test_infer_failure_drains_pending_stage_before_release(monkeypatch):
+    from concurrent.futures import wait
+
+    from transformers_mblt.utils import prefill_utils
+
+    monkeypatch.setenv("MBLT_PIPELINE_PREFILL", "1")
+    mxq = BufferedMxq()
+    model = make_model(mxq)
+    started, draining, finished = Event(), Event(), Event()
+    reposition = mxq.reposition_inputs
+    release = mxq.release_buffer
+
+    def stage(inputs, slot, lengths):
+        if get_ident() == mxq.caller:
+            return reposition(inputs, slot, lengths)
+        started.set()
+        assert draining.wait(5)
+        finished.set()
+        raise RuntimeError("lookahead also failed")
+
+    def fail_infer(*args):
+        assert started.wait(5)
+        raise RuntimeError("infer failed")
+
+    def drain(futures):
+        draining.set()
+        return wait(futures)
+
+    def release_after_stage(slot):
+        assert finished.is_set()
+        release(slot)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(prefill_utils, "wait", drain)
+        patch.setattr(mxq, "reposition_inputs", stage)
+        patch.setattr(mxq, "infer_buffer", fail_infer)
+        patch.setattr(mxq, "release_buffer", release_after_stage)
+        with pytest.raises(RuntimeError, match="infer failed"):
+            run(mxq, None, model=model)
+    assert not mxq.pending and not mxq.calls
+    run(mxq, None, model=model)
+    assert mxq.unpacked == 1 and not mxq.pending
+
+
 def test_disabled_pipeline_uses_ordinary_infer(monkeypatch):
     monkeypatch.setenv("MBLT_PIPELINE_PREFILL", "0")
     mxq = BufferedMxq()
-    _, lengths, _ = run(mxq, None)
+    model = make_model(mxq)
+    _, lengths, _ = run(mxq, None, model=model)
+    assert model._prefill_worker is None
     assert lengths == [13]
     assert [call["cache_size"] for call in mxq.calls] == [0, 4, 8, 12]

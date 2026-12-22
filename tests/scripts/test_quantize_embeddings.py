@@ -37,7 +37,7 @@ class Decoder(StaticLastOnlyMxq):
         assert shape == [1, 1, 2] and dtype == qe.qbruntime.DataType.Int8
 
     def acquire_output_npu_data(self, shape, dtype):
-        assert shape == [1, 1, 5] and dtype == qe.qbruntime.DataType.Int8
+        pytest.fail("Serial INT8 inference does not probe intermediate output types")
 
     def infer_buffer(self, *args):
         pytest.fail("Signed INT8 must not use float reposition")
@@ -113,7 +113,8 @@ def test_real_hf_load_and_prefill(source, tmp_path, decoder, monkeypatch, pipeli
     logits = model(input_ids=ids, npu_prefill_chunk_size=2, logits_to_keep=1, use_cache=False).logits
     assert logits.dtype == torch.float32 and logits.shape == (1, 1, 5)
     assert torch.all(logits == 4.5)
-    assert [c[0] for c in decoder.calls] == (["raw", "raw", "float"] if pipeline else ["float"] * 3)
+    assert model._prefill_worker is None
+    assert [c[0] for c in decoder.calls] == ["float"] * 3
     assert [c[2] for c in decoder.calls] == [0, 2, 4]
     rows = np.concatenate([c[1] for c in decoder.calls], axis=2)
     assert rows.dtype == np.int8
@@ -122,6 +123,28 @@ def test_real_hf_load_and_prefill(source, tmp_path, decoder, monkeypatch, pipeli
     assert decoder.calls[-1][0] == "float"
     with pytest.raises(ValueError, match="single sequence"):
         model(input_ids=ids.repeat(2, 1))
+    model.dispose()
+
+
+@pytest.mark.parametrize("explicit_mask", [False, True])
+def test_int8_generate_single_sequence(source, tmp_path, decoder, monkeypatch, explicit_mask):
+    monkeypatch.setenv("MBLT_PIPELINE_PREFILL", "1")
+    out = tmp_path / "int8"
+    qe.convert(source, out)
+    model = MobilintQwen3ForCausalLM.from_pretrained(str(out), local_files_only=True)
+    ids = torch.tensor([[1, 2, 3, 1, 2]])
+    kwargs = {"attention_mask": torch.ones_like(ids)} if explicit_mask else {}
+    generated = model.generate(
+        input_ids=ids, do_sample=False, max_new_tokens=2, pad_token_id=4, npu_prefill_chunk_size=2, **kwargs
+    )
+    assert generated.shape == (1, 7)
+    assert [call[2] for call in decoder.calls] == [0, 2, 4, 5]
+    assert model._prefill_worker is None
+    with pytest.raises(ValueError, match="unpadded"):
+        model(input_ids=ids, attention_mask=torch.tensor([[0, 1, 1, 1, 1]]))
+    with pytest.raises(ValueError, match="unpadded"):
+        model(input_ids=ids, attention_mask=torch.ones(2, 5))
+    assert len(decoder.calls) == 4
     model.dispose()
 
 

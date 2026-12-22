@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, Optional, Sequence, Union, cast
 
@@ -323,7 +324,17 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     def launch(self):
         self.npu_backend.launch()
 
+    _prefill_worker: Optional[ThreadPoolExecutor] = None
+
+    def _get_prefill_worker(self) -> ThreadPoolExecutor:
+        if self._prefill_worker is None:
+            self._prefill_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mblt-prefill")
+        return self._prefill_worker
+
     def dispose(self):
+        if self._prefill_worker is not None:
+            self._prefill_worker.shutdown(wait=True)
+            self._prefill_worker = None
         self.npu_backend.dispose()
 
     def get_mxq_model(self):
@@ -937,7 +948,10 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         source = inputs_embeds if inputs_embeds is not None else input_ids
         assert source is not None
-        mask = self.resolve_batched_attention_mask(source, attention_mask)
+        # Keep the original INT8 mask for validation before dropping the single-row mask.
+        mask = attention_mask
+        if getattr(self.config, "mblt_embedding_quantization", None) is None:
+            mask = self.resolve_batched_attention_mask(source, attention_mask)
         if use_cache and past_key_values is None:
             past_key_values = self._get_cache("", max(1, self.config.max_batch_size), 0)
         if cache_position is None:
@@ -1002,8 +1016,16 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         source = inputs_embeds if inputs_embeds is not None else input_ids
         assert source is not None
         int8_table = getattr(self.config, "mblt_embedding_quantization", None) is not None
-        if int8_table and (attention_mask is not None or source.shape[0] != 1):
-            raise ValueError("INT8 token embeddings support a single sequence only.")
+        if int8_table:
+            if source.shape[0] != 1:
+                raise ValueError("INT8 token embeddings support a single sequence only.")
+            # During cached decode the mask may cover both the prompt and the new token.
+            if attention_mask is not None and (
+                attention_mask.ndim != 2 or attention_mask.shape[0] != 1
+                or attention_mask.shape[1] < source.shape[1] or not torch.all(attention_mask == 1)
+            ):
+                raise ValueError("INT8 token embeddings require a single unpadded attention mask.")
+            attention_mask = None
         if attention_mask is not None:
             self._validate_batch_cache(past_key_values, attention_mask.shape[0])
             if inputs_embeds is None:
@@ -1057,18 +1079,21 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
                 past_key_values.update_cache_position(cache_position[start:end])
 
         if (
-            seq_len > resolved_npu_prefill_chunk_size
+            not quantized  # Signed INT8 reposition is part of infer_to_float; lookup alone doesn't pay for a worker.
+            and seq_len > resolved_npu_prefill_chunk_size
             and source.shape[0] == 1
             and source.device.type == "cpu"
             and self._is_last_only_selector(logits_to_keep, seq_len)
             and os.getenv("MBLT_PIPELINE_PREFILL", "1") != "0"
         ):
             result = pipeline_prefill(
-                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance, quantized
+                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance,
+                self._get_prefill_worker,
             )
             if result is not None:
                 dtype = inputs_embeds.dtype if inputs_embeds is not None else self.get_input_embeddings().weight.dtype
-                logits = torch.tensor(result, dtype=torch.float32 if quantized else dtype, device=source.device)
+                logits = torch.tensor(result, dtype=dtype, device=source.device)
+                # infer_buffer returns HWC, without the extra batch axis that infer adds for NHWC inputs.
                 return logits if expand_dims else logits.squeeze(0)
 
         # Keep eager lookup for batch, decode and arbitrary selectors (which can issue one infer per token).

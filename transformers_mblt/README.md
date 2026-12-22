@@ -1056,18 +1056,20 @@ scaling. This saves 75% of the **table** bytes versus FP32, not 75% of total mod
   up with their own `core_mode`, so one per-core-mode mapping can serve a `global4` base and a `single`
   draft. The former `eagle3_npu_chunk_size` field is no longer read.
 
-For floating-point single-sequence generation with multiple CPU-side chunks, the shared decoder can prepare the next chunk in a
-second host buffer while the NPU processes the current one. Plain causal LMs look up only the current and next
-embedding rows. Vision-language models can reuse the same pipeline with already merged embeddings. Inference and KV
-updates stay in order. The LM head still runs and writes its buffer for each chunk; the host unpacks only the last
+For a single sequence of floating-point embeddings split into multiple CPU-side chunks, the shared decoder can
+prepare the next chunk in a second host buffer while the NPU processes the current one. Plain causal LMs look up
+only the current and next chunks. Vision-language models can use already merged embeddings. The decoder
+starts one worker on its first eligible prefill, reuses it across prompts and shuts it down on `dispose()`. Only
+host preparation runs on that worker; buffers belong to one forward call. Inference and KV updates stay in order.
+The LM head still runs and writes its buffer for each chunk; the host unpacks only the last
 logits. This requires a single-variant MXQ with dynamic-width HWC inputs and one fixed last-token output. Batch,
 single-chunk and multi-position logits requests use the normal path. Set `MBLT_PIPELINE_PREFILL=0` to compare with
 serial execution. In pipeline mode, NPU timing counts `infer_buffer` calls, not concurrent CPU preparation; compare
 wall-clock TTFT and prefill TPS across modes.
 
-With an INT8 table the same switch controls one-chunk lookup ahead. Signed INT8 reposition stays inside inference.
-The decoder requests native intermediate outputs where available and uses `infer_to_float` for the final logits.
-The LM head and output transfer still run. Lookup overlap alone may not outweigh thread overhead.
+Signed INT8 rows always use serial chunked `infer_to_float`, regardless of `MBLT_PIPELINE_PREFILL`. Lookup runs
+once for the prompt. Reposition stays inside inference, so a worker could only overlap lookup; this did not improve
+TTFT on Qwen3-0.6B on ARIES. An omitted or all-ones single-row attention mask is supported, not padding or batches.
 
 #### EAGLE-3 tree settings
 

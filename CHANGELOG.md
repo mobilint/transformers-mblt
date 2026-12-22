@@ -6,9 +6,11 @@
 
 - Add `python -m scripts.quantize_embeddings SOURCE DESTINATION` for compatible single-sequence causal LMs.
   The local release stores a frozen INT8 token table, validates its scales against the MXQ at load time and
-  returns floating-point logits without scaling the embedding rows again.
+  returns floating-point logits without scaling the embedding rows again. Signed INT8 rows use serial chunked
+  inference even when the floating-point prefill pipeline is enabled.
 - Overlap input preparation and reposition for the next prefill chunk with the current inference on compatible
-  single-sequence text and vision-language MXQs. Set `MBLT_PIPELINE_PREFILL=0` to use serial inference.
+  single-sequence text and vision-language MXQs. Each decoder reuses one lazy worker until `dispose()`.
+  Set `MBLT_PIPELINE_PREFILL=0` to use serial inference.
 
 - Gemma 4 language model (`mobilint-gemma4_text`): `MobilintGemma4ForCausalLM` runs text generation on the language
   MXQ (qbcompiler `--part language`) of models such as `google/gemma-4-E2B-it`. The token embeddings and the

@@ -1,37 +1,13 @@
 """Single-sequence prefill: prepare one chunk ahead without concurrent KV writes."""
 
 import time
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack
-from typing import Callable, Optional, TypeVar
+from typing import Callable, Optional
 
 import numpy as np
 import qbruntime
 import torch
-
-
-class _UnsupportedBufferModel(Exception):
-    """infer_buffer rejected a CPU-offloaded MXQ before executing its first chunk."""
-
-
-_Chunk = TypeVar("_Chunk")
-
-
-def _run_chunks(
-    seq_len: int, chunk_size: int, stage: Callable[[int], _Chunk],
-    infer: Callable[[_Chunk, int], None], advance: Callable[[int, int, float], None],
-) -> None:
-    """Wait for any outstanding preparation on failure before the caller releases buffers."""
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        current = stage(0)
-        for start in range(0, seq_len, chunk_size):
-            end = min(start + chunk_size, seq_len)
-            pending = worker.submit(stage, end) if end < seq_len else None
-            before = time.perf_counter()
-            infer(current, start)
-            advance(start, end, time.perf_counter() - before)
-            if pending is not None:
-                current = pending.result()
 
 
 def pipeline_prefill(
@@ -41,7 +17,7 @@ def pipeline_prefill(
     cache_size: int,
     prepare: Callable[[int, int], list[np.ndarray]],
     advance: Callable[[int, int, float], None],
-    quantized: bool = False,
+    get_worker: Callable[[], ThreadPoolExecutor],
 ) -> Optional[np.ndarray]:
     """Stage HWC inputs in alternating runtime buffers and unpack only the last output.
 
@@ -53,39 +29,6 @@ def pipeline_prefill(
     outputs = model.get_model_output_shape()
     if len(outputs) != 1 or tuple(outputs[0][:2]) != (1, 1) or len(outputs[0]) != 3 or outputs[0][-1] <= 0:
         return None
-    if quantized:
-        # Standalone reposition_inputs accepts float32 and uint8, not signed int8. Let the runtime
-        # handle the native layout, while still looking up the next chunk on the worker.
-        @torch.no_grad()
-        def lookup(start: int) -> list[np.ndarray]:
-            return prepare(start, min(start + chunk_size, seq_len))
-
-        # Only request native intermediate logits if the MXQ accepts that output dtype. Probe
-        # before the first write rather than retrying an inference that might have changed KV.
-        try:
-            model.acquire_output_npu_data(list(outputs[0]), dtype=qbruntime.DataType.Int8)
-            raw_output = True
-        except qbruntime.QbRuntimeError as exc:
-            if "Model_DtypeMismatched" not in str(exc):
-                raise
-            raw_output = False
-
-        def infer_int8(rows: list[np.ndarray], start: int) -> None:
-            nonlocal last
-            intermediate = raw_output and start + chunk_size < seq_len
-            if intermediate:
-                result = model.infer(rows, None, cache_size + start)
-            else:
-                result = model.infer_to_float(rows, cache_size=cache_size + start)
-            if result is None:
-                raise RuntimeError("Text MXQ inference returned None.")
-            if not intermediate:
-                last = result[0].reshape(outputs[0])
-
-        last = None
-        _run_chunks(seq_len, chunk_size, lookup, infer_int8, advance)
-        return last
-
     shapes = model.get_model_input_shape()
     infos = model.get_input_buffer_info()
     # reposition_inputs takes raw pointers and sequence multipliers, not checked tensor shapes.
@@ -127,19 +70,29 @@ def pipeline_prefill(
             model.reposition_inputs(arrays, buffers, [[1, end - start, 1] for _ in shapes])
             return buffers, actual
 
-        def infer(chunk: tuple[list[qbruntime.Buffer], list[list[int]]], start: int) -> None:
-            buffers, actual = chunk
-            try:
-                model.infer_buffer(buffers, output, actual, cache_size + start)
-            except qbruntime.QbRuntimeError as exc:
-                if start == 0 and "Model_DtypeMismatched" in str(exc):
-                    raise _UnsupportedBufferModel from exc
-                raise
-
+        current = stage(0)
+        worker = get_worker()
+        pending = None
         try:
-            _run_chunks(seq_len, chunk_size, stage, infer, advance)
-        except _UnsupportedBufferModel:
-            return None
+            for start in range(0, seq_len, chunk_size):
+                end = min(start + chunk_size, seq_len)
+                pending = worker.submit(stage, end) if end < seq_len else None
+                buffers, actual = current
+                before = time.perf_counter()
+                try:
+                    model.infer_buffer(buffers, output, actual, cache_size + start)
+                except qbruntime.QbRuntimeError as exc:
+                    # CPU-offloaded MXQs reject infer_buffer before execution. Never replay a completed chunk.
+                    if start == 0 and "Model_DtypeMismatched" in str(exc):
+                        return None
+                    raise
+                advance(start, end, time.perf_counter() - before)
+                if pending is not None:
+                    current = pending.result()
+        finally:
+            # The worker outlives these slots. Drain lookahead on failure/fallback without masking the caller's error.
+            if pending is not None:
+                wait([pending])
 
         # The MXQ still executes its LM head and writes the output buffer on every chunk.
         logits = np.empty(outputs[0], dtype=np.float32)
