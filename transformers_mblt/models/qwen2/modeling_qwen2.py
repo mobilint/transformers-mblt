@@ -42,33 +42,16 @@ class MobilintQwen2ForCausalLM(MobilintModelMixin, MobilintGenerationMixin):
         count_npu_time: bool = False,
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
-        if (input_ids is None) ^ (inputs_embeds is not None):
-            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
-
-        if inputs_embeds is None:
-            inputs_embeds = self.embed_tokens(input_ids)
-            
-        assert inputs_embeds is not None
-        configured_batch_size = max(1, self.config.max_batch_size)
-        effective_attention_mask = self.resolve_batched_attention_mask(inputs_embeds, attention_mask)
-
-        if use_cache and past_key_values is None:
-            past_key_values = self._get_cache("", configured_batch_size, 0)
-
-        if cache_position is None:
-            past_seen_tokens = past_key_values.get_seq_length() if past_key_values is not None else 0
-            cache_position = cast(torch.LongTensor, torch.arange(
-                past_seen_tokens, past_seen_tokens + inputs_embeds.shape[1], device=inputs_embeds.device
-            ))
-        
-        logits = self.llm_forward(
-            inputs_embeds,
-            past_key_values,
-            cache_position,
-            npu_prefill_chunk_size,
-            count_npu_time=count_npu_time,
-            attention_mask=effective_attention_mask,
+        logits, past_key_values = self._forward_text(
+            input_ids=input_ids,
+            inputs_embeds=inputs_embeds,
+            attention_mask=attention_mask,
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            cache_position=cache_position,
             logits_to_keep=logits_to_keep,
+            npu_prefill_chunk_size=npu_prefill_chunk_size,
+            count_npu_time=count_npu_time,
         )
 
         loss = None

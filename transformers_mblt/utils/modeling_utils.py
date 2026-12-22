@@ -4,6 +4,7 @@ import os
 import threading
 import time
 import warnings
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, NamedTuple, Optional, Sequence, Union, cast
 
@@ -24,6 +25,7 @@ from .configuration_utils import (
 )
 from .moe_utils import MobilintMixtureOfExpertsNPUBackend
 from .multi_slot_dispatch import GroupedRows
+from .prefill_utils import pipeline_prefill
 
 logger = logging.getLogger(__name__)
 
@@ -300,7 +302,17 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     def launch(self):
         self.npu_backend.launch()
 
+    _prefill_worker: Optional[ThreadPoolExecutor] = None
+
+    def _get_prefill_worker(self) -> ThreadPoolExecutor:
+        if self._prefill_worker is None:
+            self._prefill_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mblt-prefill")
+        return self._prefill_worker
+
     def dispose(self):
+        if self._prefill_worker is not None:
+            self._prefill_worker.shutdown(wait=True)
+            self._prefill_worker = None
         self.npu_backend.dispose()
 
     def get_mxq_model(self):
@@ -903,9 +915,32 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         )
         return torch.tensor(logits_ndarray, dtype=dtype, device=device)
 
+    def _forward_text(
+        self, *, input_ids: Optional[torch.Tensor], inputs_embeds: Optional[torch.Tensor],
+        attention_mask: Optional[torch.Tensor], past_key_values: Optional[MobilintCache], use_cache: Optional[bool],
+        cache_position: Optional[torch.Tensor], logits_to_keep: Union[int, torch.Tensor],
+        npu_prefill_chunk_size: Optional[int], count_npu_time: bool,
+    ) -> tuple[torch.Tensor, Optional[MobilintCache]]:
+        """Prepare the common causal LM arguments without looking up a full prompt up front."""
+        if (input_ids is None) == (inputs_embeds is None):
+            raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
+        source = inputs_embeds if inputs_embeds is not None else input_ids
+        assert source is not None
+        mask = self.resolve_batched_attention_mask(source, attention_mask)
+        if use_cache and past_key_values is None:
+            past_key_values = self._get_cache("", max(1, self.config.max_batch_size), 0)
+        if cache_position is None:
+            start = past_key_values.get_seq_length() if past_key_values is not None else 0
+            cache_position = torch.arange(start, start + source.shape[1], device=source.device)
+        logits = self.llm_forward(
+            inputs_embeds, past_key_values, cache_position, npu_prefill_chunk_size,
+            count_npu_time=count_npu_time, attention_mask=mask, logits_to_keep=logits_to_keep, input_ids=input_ids,
+        )
+        return logits, past_key_values
+
     def llm_forward(
         self,
-        inputs_embeds: torch.Tensor,
+        inputs_embeds: Optional[torch.Tensor],
         past_key_values: Optional[MobilintCache],
         cache_position: torch.Tensor,
         npu_prefill_chunk_size: Optional[int] = None,
@@ -914,6 +949,9 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         logits_to_keep: Union[int, torch.Tensor] = 1,
         extra_inputs: Optional[np.ndarray] = None,
         pack_extra_inputs: Optional[Callable[..., list[np.ndarray]]] = None,
+        *,
+        input_ids: Optional[torch.Tensor] = None,
+        expand_dims: bool = True,
     ):
         """Chunked MXQ prefill / decode with HF-style ``logits_to_keep``.
 
@@ -948,8 +986,12 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         resolved_npu_prefill_chunk_size = self.resolve_npu_prefill_chunk_size(npu_prefill_chunk_size)
         self.npu_time = 0.0 if count_npu_time else None
 
+        if (inputs_embeds is None) == (input_ids is None):
+            raise ValueError("Provide exactly one of input_ids and inputs_embeds for text inference.")
         if attention_mask is not None:
             self._validate_batch_cache(past_key_values, attention_mask.shape[0])
+            if inputs_embeds is None:
+                inputs_embeds = self.get_input_embeddings()(input_ids)
             return self._llm_forward_batch(
                 inputs_embeds,
                 attention_mask,
@@ -960,29 +1002,24 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
                 pack_extra_inputs=pack_extra_inputs,
             )
 
-        inputs_embeds_numpy = inputs_embeds.type(torch.float32).cpu().numpy()
-        if inputs_embeds_numpy.ndim == 3:
-            inputs_embeds_numpy = np.expand_dims(inputs_embeds_numpy, 1)  # (batch, 1, seqlen, hidden_size)
-
-        seq_len = inputs_embeds_numpy.shape[2]
+        source = inputs_embeds if inputs_embeds is not None else input_ids
+        assert source is not None
+        seq_len = source.shape[-2] if inputs_embeds is not None else source.shape[-1]
         self._bind_single_slot_cache(past_key_values)
-        mxq_model = self.npu_backend.mxq_models[0]
+        # KV binding is to slot 0 even inside a use_mxq_model context for auxiliary towers.
+        slots = getattr(self.npu_backend, "mxq_models", None)
+        mxq_model = slots[0] if slots else self.get_mxq_model()
         initial_cache_size = 0 if past_key_values is None else past_key_values.get_seq_length()
         timing_phase: Literal["prefill", "decode"] = "prefill" if initial_cache_size == 0 else "decode"
 
-        def _do_infer(start: int, end: int) -> np.ndarray:
-            # When the caller did not supply a cache, use ``start`` (the number
-            # of tokens already fed to the NPU within this call) as the KV
-            # cache_size. Every path calls ``_do_infer`` with monotonically
-            # increasing, contiguous windows, so ``start`` is exactly the
-            # running "processed so far" count. Without this, Path 3's prefix
-            # walks would pass cache_size=0 for every chunk and the size-1
-            # kept-position captures would see no left context — silently
-            # corrupting keep-all / perplexity logits when use_cache is unset.
-            # Path 1 and Path 2 have the same latent issue for multi-chunk
-            # prefills; the same fix covers them.
-            cache_size = start if past_key_values is None else past_key_values.get_seq_length()
-            chunk = inputs_embeds_numpy[:, :, start:end, :]
+        def prepare(start: int, end: int) -> list[np.ndarray]:
+            if inputs_embeds is None:
+                rows = self.get_input_embeddings()(source[:, start:end])
+            else:
+                rows = inputs_embeds[..., start:end, :]
+            chunk = rows.detach().to(device="cpu", dtype=torch.float32).numpy()
+            if expand_dims and chunk.ndim == 3:
+                chunk = np.expand_dims(chunk, 1)
             infer_inputs = [chunk]
             if extra_inputs is not None:
                 infer_inputs.append(extra_inputs[:, start:end, :])
@@ -990,18 +1027,45 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
                 infer_inputs.extend(
                     pack_extra_inputs(chunk_start=start, sequence_lengths_chunks=[end - start], cache_ids=[0])
                 )
+            return infer_inputs
+
+        def advance(start: int, end: int, elapsed: float) -> None:
             if count_npu_time:
-                t0 = time.perf_counter()
-                result = mxq_model.infer(infer_inputs, None, cache_size)
-                elapsed = time.perf_counter() - t0
                 assert self.npu_time is not None
                 self.npu_time += elapsed
                 self._record_npu_timing(timing_phase, elapsed)
-            else:
-                result = mxq_model.infer(infer_inputs, None, cache_size)
-            assert result is not None, "mxq infer result is None!"
             if past_key_values is not None:
                 past_key_values.update_cache_position(cache_position[start:end])
+
+        if (
+            seq_len > resolved_npu_prefill_chunk_size
+            and source.shape[0] == 1
+            and source.device.type == "cpu"
+            and self._is_last_only_selector(logits_to_keep, seq_len)
+            and os.getenv("MBLT_PIPELINE_PREFILL", "1") != "0"
+        ):
+            result = pipeline_prefill(
+                mxq_model, seq_len, resolved_npu_prefill_chunk_size, initial_cache_size, prepare, advance,
+                self._get_prefill_worker,
+            )
+            if result is not None:
+                dtype = inputs_embeds.dtype if inputs_embeds is not None else self.get_input_embeddings().weight.dtype
+                logits = torch.tensor(result, dtype=dtype, device=source.device)
+                # infer_buffer returns HWC, without the extra batch axis that infer adds for NHWC inputs.
+                return logits if expand_dims else logits.squeeze(0)
+
+        # Keep eager lookup for batch, decode and arbitrary selectors (which can issue one infer per token).
+        if inputs_embeds is None:
+            inputs_embeds = self.get_input_embeddings()(input_ids)
+
+        def _do_infer(start: int, end: int) -> np.ndarray:
+            infer_inputs = prepare(start, end)
+            cache_size = start if past_key_values is None else past_key_values.get_seq_length()
+            before = time.perf_counter() if count_npu_time else 0.0
+            result = mxq_model.infer(infer_inputs, None, cache_size)
+            if result is None:
+                raise RuntimeError("Text MXQ inference returned None.")
+            advance(start, end, time.perf_counter() - before if count_npu_time else 0.0)
             return result[0]
 
         logits = self._run_chunked_logits_to_keep(

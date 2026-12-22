@@ -8,8 +8,8 @@ Supported compiled layouts (each dispatch honors its own layout — the
   * 2-input ``[inputs (1,-1,H), deepstack (num_layers,-1,H)]`` — legacy/static
     (2B/4B W8): MRoPE baked into the compiled model, no rope tensor is fed.
   * 3-input ``[inputs (1,-1,H), deepstack (num_layers,-1,H), rope (1,-1,peSize)]``
-    — dynamic (8B W8 shipped on HF Hub): rope threaded through ``_do_infer``
-    after deepstack.
+    — dynamic (8B W8 shipped on HF Hub): rope threaded through the single-row
+    extras after deepstack.
   * 4-input ``[inputs, deepstack_0, deepstack_1, deepstack_2]`` — split/static.
   * 5-input ``[inputs, deepstack_0, deepstack_1, deepstack_2, rope]`` —
     split/dynamic.
@@ -22,7 +22,7 @@ which collapses to ``1`` on batch builds (all inputs fuse into a single
 buffer). We use the variant handle's ``get_model_input_shape()`` instead —
 it reports one entry per tensor input on every layout. The tests below cover
 count detection for all three shipped shapes and end-to-end pack-order
-assertions for both 3-input dispatches (non-batch ``_do_infer`` and batched
+assertions for both 3-input dispatches (non-batch shared ``llm_forward`` extras and batched
 ``_llm_forward_batch_deepstack``).
 """
 
@@ -141,7 +141,7 @@ def test_classify_mxq_signature_rejects_unknown_count(num_mxq_inputs: int) -> No
 # ---------------------------------------------------------------------------
 # End-to-end pack-order checks. The two 3-input dispatches emit different
 # extras orders on purpose (each matches the actual compiled MXQ):
-#   * non-batch ``_do_infer``: ``[inputs, deepstack, rope]``
+#   * non-batch shared ``llm_forward`` extras: ``[inputs, deepstack, rope]``
 #   * batched ``_llm_forward_batch_deepstack``: ``[inputs, rope, deepstack]``
 # ---------------------------------------------------------------------------
 
@@ -195,7 +195,7 @@ def _make_single_batch_model(
 
 
 def test_single_batch_pack_2input_omits_rope() -> None:
-    """Legacy non-batch 2-input MXQ: ``_do_infer`` emits ``[inputs, deepstack]``."""
+    """Legacy non-batch 2-input MXQ: the single-row extras are ``[deepstack]``."""
     hidden_size = 4
     num_layers = 3
     seq_len = 2
