@@ -12,6 +12,7 @@ from typing import Any
 
 from benchmark.transformers.asr_metrics import SampleTiming, add_device_efficiency_metrics
 from benchmark.transformers.asr_qwen_utils import QWEN_ASR_INSTALL_HINT
+from transformers_mblt.cli.tps_table import SECTION_ASR_MEASURE, iter_json_rows, json_key_for
 
 
 def asr_pipeline_inputs(sample: Mapping[str, Any]) -> list[tuple[Any, dict[str, Any]]]:
@@ -357,6 +358,7 @@ def write_combined_outputs(
     rows: list[dict[str, Any]] = []
     status_rows: list[list[Any]] = []
     summary_field_names = {field.name for field in dataclasses.fields(asr_metric_summary_cls)}
+    npu_timing_keys = [json_key_for(column, SECTION_ASR_MEASURE) for column in iter_json_rows(SECTION_ASR_MEASURE)]
     for path in sorted(output_dir.glob("*.json")):
         if path.name == host_pc_info_filename:
             continue
@@ -395,14 +397,11 @@ def write_combined_outputs(
         device_metric = add_device_efficiency_metrics(asr, device_metric)
         payload_num_beams = payload.get("num_beams")
         row_num_beams = int(payload_num_beams) if isinstance(payload_num_beams, int) else None
-        rows.append(
-            format_metrics_row_func(
-                str(payload.get("model", path.stem)),
-                row_num_beams,
-                summary,
-                device_metric,
-            )
-        )
+        row = format_metrics_row_func(str(payload.get("model", path.stem)), row_num_beams, summary, device_metric)
+        npu_timing = asr.get("npu_timing")
+        if isinstance(npu_timing, dict):
+            row.update({key: npu_timing[key] for key in npu_timing_keys if key in npu_timing})
+        rows.append(row)
 
     combined_csv = output_dir / "combined.csv"
     combined_md = output_dir / "combined.md"
@@ -421,6 +420,7 @@ def write_combined_outputs(
             for row in rows:
                 writer.writerow({key: ("" if value is None else value) for key, value in row.items()})
 
+        npu_timing_keys = [key for key in npu_timing_keys if key in seen_headers]
         markdown_rows = []
         for row in rows:
             markdown_rows.append(
@@ -437,6 +437,7 @@ def write_combined_outputs(
                     "" if row.get("sec_per_j") is None else f"{float(row['sec_per_j']):.4f}",
                     "" if row.get("j_per_sec") is None else f"{float(row['j_per_sec']):.6f}",
                     f"{float(row.get('decode_tokens_per_s', 0.0)):.4f}",
+                    *[f"{row[key]:.6g}" if row.get(key) is not None else "" for key in npu_timing_keys],
                 ]
             )
         combined_md.write_text(
@@ -454,6 +455,7 @@ def write_combined_outputs(
                     "sec/J",
                     "J/sec",
                     "decode_tokens_per_s",
+                    *npu_timing_keys,
                 ],
                 markdown_rows,
             ),

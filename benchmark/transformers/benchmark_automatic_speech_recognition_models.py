@@ -38,6 +38,7 @@ from benchmark.common.summary_utils import markdown_table as _markdown_table_com
 from benchmark.common.summary_utils import write_summary_markdown as _write_summary_markdown
 from benchmark.transformers.asr_metrics import (
     ASRMetricSummary,
+    ASRNPUTiming,
     SampleTiming,
     add_device_efficiency_metrics,
     format_metrics_row,
@@ -97,6 +98,7 @@ from benchmark.transformers.benchmark_target_utils import (
 )
 from benchmark.transformers.benchmark_target_utils import revision_exists as _revision_exists_shared
 from benchmark.transformers.benchmark_target_utils import select_revision as _select_revision_shared
+from transformers_mblt.cli.tps_table import SECTION_ASR_MEASURE, render_run_json
 from transformers_mblt.utils.benchmark_cli_common import (
     CORE_MODE_CHOICES as _CORE_MODE_CHOICES_COMMON,
 )
@@ -453,6 +455,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=2,
         help="number of additional warmup samples consumed before measured samples",
+    )
+    parser.add_argument(
+        "--count-npu-time",
+        action="store_true",
+        help="report encoder and decoder NPU time for Mobilint Whisper (off by default)",
     )
     parser.add_argument("--seed", type=int, default=0, help="dataset shuffle seed")
     parser.add_argument(
@@ -900,6 +907,9 @@ def _measure_target(
     tracker = _build_device_tracker_common(target_args, pipe)
     _print_device_status_common(target_args, tracker)
     timings: list[SampleTiming] = []
+    npu_timing_scope = (
+        getattr(getattr(pipe, "model", None), "benchmark_npu_timing", None) if target_args.count_npu_time else None
+    )
     try:
         if tracker is not None:
             tracker.start()
@@ -917,7 +927,16 @@ def _measure_target(
                             f"duration_s={_sample_audio_duration_s(sample):.2f}"
                         )
                         continue
-                    timings.append(_run_one_sample(pipe, sample, generate_kwargs, native_language=native_language))
+                    if npu_timing_scope is None:
+                        timing = _run_one_sample(pipe, sample, generate_kwargs, native_language=native_language)
+                    else:
+                        with npu_timing_scope():
+                            timing = _run_one_sample(pipe, sample, generate_kwargs, native_language=native_language)
+                        timing.npu_timing = ASRNPUTiming(
+                            total_wall_time_s=timing.generate_time_s,
+                            **pipe.model.get_benchmark_npu_timing(),
+                        )
+                    timings.append(timing)
                     progress_bar.update(1)
         finally:
             stop_qbruntime_trace(trace_handle)
@@ -976,8 +995,17 @@ def _write_target_json(
     effective_generate_kwargs = [item for item in effective_generate_kwargs if item is not None]
     if effective_generate_kwargs:
         payload["effective_generate_kwargs"] = effective_generate_kwargs[0]
+    npu_timing = ASRNPUTiming.sum_samples(sample_timings)
+    if npu_timing is not None:
+        payload["asr"]["npu_timing"] = render_run_json(SECTION_ASR_MEASURE, npu_timing)
     if args.save_samples:
-        payload["samples"] = [asdict(item) for item in sample_timings]
+        payload["samples"] = []
+        for item in sample_timings:
+            sample_json = asdict(item)
+            sample_json.pop("npu_timing")
+            if item.npu_timing is not None:
+                sample_json["npu_timing"] = render_run_json(SECTION_ASR_MEASURE, item.npu_timing)
+            payload["samples"].append(sample_json)
     with out_path.open("w", encoding="utf-8") as file:
         json.dump(payload, file, indent=2, ensure_ascii=False)
 

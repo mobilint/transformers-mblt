@@ -18,10 +18,13 @@ import torch
 
 from transformers_mblt.models.whisper.modeling_whisper import (
     MobilintWhisperDecoder,
+    MobilintWhisperEncoder,
     MobilintWhisperForConditionalGeneration,
     MobilintWhisperModel,
 )
+from transformers_mblt.utils import modeling_utils
 from transformers_mblt.utils.cache_utils import MobilintWhisperCache
+from transformers_mblt.utils.generation_utils import MobilintGenerationMixin
 from transformers_mblt.utils.multi_slot_dispatch import MultiSlotDispatcher
 
 
@@ -336,3 +339,73 @@ def test_conditional_generation_forward_threads_npu_prefill_chunk_size(monkeypat
     )
 
     assert captured["npu_prefill_chunk_size"] == 256
+
+
+@pytest.mark.parametrize(
+    ("use_cache", "chunk_size", "num_beams", "expected_calls"),
+    [(True, 2, 3, 3), (False, 2, 1, 3), (False, 8, 1, 1)],
+)
+def test_whisper_component_npu_timing(
+    monkeypatch: pytest.MonkeyPatch, use_cache: bool, chunk_size: int, num_beams: int, expected_calls: int
+) -> None:
+    decoder_mxq = _ChunkTrackingMxqModel()
+    decoder = _make_decoder(decoder_mxq)
+    encoder = object.__new__(MobilintWhisperEncoder)
+    encoder.config = SimpleNamespace(
+        max_source_positions=2, output_attentions=False, output_hidden_states=False, return_dict=True
+    )
+    encoder.conv1 = SimpleNamespace(stride=[1])
+    encoder.conv2 = SimpleNamespace(stride=[2])
+    encoder_infer_calls = []
+
+    def encode(inputs: list[np.ndarray]) -> list[np.ndarray]:
+        encoder_infer_calls.append(inputs[0].shape)
+        return [np.ones((1, 2, 2), dtype=np.float32)]
+
+    encoder.npu_backend = SimpleNamespace(mxq_model=SimpleNamespace(infer=encode))
+    model = object.__new__(MobilintWhisperForConditionalGeneration)
+    monkeypatch.setattr(MobilintWhisperForConditionalGeneration, "get_encoder", lambda self: encoder)
+    monkeypatch.setattr(MobilintWhisperForConditionalGeneration, "get_decoder", lambda self: decoder)
+    monkeypatch.setattr(MobilintGenerationMixin, "prepare_inputs_for_generation", lambda self, **kwargs: {})
+    clock_calls = []
+
+    def perf_counter() -> float:
+        clock_calls.append(None)
+        return len(clock_calls) * 0.125
+
+    monkeypatch.setattr(modeling_utils, "time", SimpleNamespace(perf_counter=perf_counter))
+
+    def transcribe() -> torch.Tensor:
+        encoder_output = encoder.forward(torch.zeros((1, 3, 4)))
+        model.prepare_inputs_for_generation()
+        return decoder.decoder_forward(
+            torch.ones((num_beams, 1, 5, 2)),
+            encoder_output.last_hidden_state,
+            MobilintWhisperCache(decoder_mxq, batch_size=num_beams) if use_cache else None,
+            torch.arange(5),
+            input_ids=torch.arange(5).repeat(num_beams, 1),
+            npu_prefill_chunk_size=chunk_size,
+        )
+
+    baseline = transcribe()
+    assert not clock_calls
+    with model.benchmark_npu_timing():
+        measured = transcribe()
+    assert torch.equal(baseline, measured)
+    assert encoder_infer_calls == [(1, 4, 3)] * 2
+    assert len(decoder_mxq.calls) == expected_calls * 2
+    assert len(clock_calls) == 2 * (1 + expected_calls)
+    assert model.get_benchmark_npu_timing() == {
+        "encoder_npu_time_s": 0.125,
+        "encoder_npu_calls": 1,
+        "decoder_npu_time_s": 0.125 * expected_calls,
+        "decoder_npu_calls": expected_calls,
+        "decoder_steps": 1,
+    }
+    transcribe()
+    assert len(clock_calls) == 2 * (1 + expected_calls)
+
+    with pytest.raises(RuntimeError), model.benchmark_npu_timing():
+        raise RuntimeError("sample failed")
+    transcribe()
+    assert len(clock_calls) == 2 * (1 + expected_calls)

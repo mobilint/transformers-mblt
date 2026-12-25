@@ -39,6 +39,44 @@ def _load_jiwer() -> types.ModuleType:
     return jiwer
 
 
+@dataclass(frozen=True)
+class ASRNPUTiming:
+    """Whisper component times and counters over one or more successful transcriptions."""
+
+    encoder_npu_time_s: float
+    encoder_npu_calls: int
+    decoder_npu_time_s: float
+    decoder_npu_calls: int
+    decoder_steps: int
+    total_wall_time_s: float
+
+    @property
+    def host_time_s(self) -> float:
+        return self.total_wall_time_s - (self.encoder_npu_time_s + self.decoder_npu_time_s)
+
+    @property
+    def encoder_to_decoder_npu_time_ratio(self) -> float | None:
+        return self.encoder_npu_time_s / self.decoder_npu_time_s if self.decoder_npu_time_s else None
+
+    @property
+    def decoder_npu_time_per_step_s(self) -> float | None:
+        return self.decoder_npu_time_s / self.decoder_steps if self.decoder_steps else None
+
+    @classmethod
+    def sum_samples(cls, samples: Sequence[SampleTiming]) -> ASRNPUTiming | None:
+        timings = [sample.npu_timing for sample in samples if sample.npu_timing is not None]
+        if not timings:
+            return None
+        return cls(
+            encoder_npu_time_s=sum(timing.encoder_npu_time_s for timing in timings),
+            encoder_npu_calls=sum(timing.encoder_npu_calls for timing in timings),
+            decoder_npu_time_s=sum(timing.decoder_npu_time_s for timing in timings),
+            decoder_npu_calls=sum(timing.decoder_npu_calls for timing in timings),
+            decoder_steps=sum(timing.decoder_steps for timing in timings),
+            total_wall_time_s=sum(timing.total_wall_time_s for timing in timings),
+        )
+
+
 @dataclass
 class SampleTiming:
     """One ASR sample's measured timing and decoding stats."""
@@ -51,6 +89,7 @@ class SampleTiming:
     reference: str
     hypothesis: str
     effective_generate_kwargs: dict[str, Any] | None = None
+    npu_timing: ASRNPUTiming | None = None
 
 
 @dataclass

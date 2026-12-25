@@ -1,4 +1,6 @@
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any, Optional, Union, cast
 
 import torch
@@ -38,6 +40,7 @@ class MobilintWhisperPreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     main_input_name = "input_features"
     input_modalities = ("audio", "text")
+    _count_npu_time = False
 
 class MobilintWhisperEncoder(MobilintModelMixin, MobilintWhisperPreTrainedModel):
     npu_backend_prefix = "encoder_"
@@ -82,7 +85,7 @@ class MobilintWhisperEncoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
         if output_hidden_states:
             logger.warning("output_hidden_states is not supported.")
         
-        hidden_states = self.mxq_forward(input_features.permute(0, 2, 1))
+        hidden_states = self.mxq_forward(input_features.permute(0, 2, 1), count_npu_time=self._count_npu_time)
         if hidden_states.ndim == 2:
             hidden_states = hidden_states.unsqueeze(0)
         elif hidden_states.ndim == 4 and hidden_states.shape[1] == 1:
@@ -235,9 +238,12 @@ class MobilintWhisperDecoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
         seq_axis = hidden_states.ndim - 2
         seq_length = int(hidden_states.shape[seq_axis])
         if seq_length <= resolved_chunk_size:
-            return super().decoder_forward(hidden_states, encoder_hidden_states, None, cache_position)
+            return super().decoder_forward(
+                hidden_states, encoder_hidden_states, None, cache_position, count_npu_time=self._count_npu_time
+            )
 
         mxq_model = self.npu_backend.mxq_model
+        infer = self._timed_mxq_infer(mxq_model.infer, "decode") if self._count_npu_time else mxq_model.infer
         bind_cacheless([(mxq_model, 0)])  # save the cache that holds the slot before the chunks overwrite it
         encoder_hidden_states_numpy = encoder_hidden_states.type(torch.float32).cpu().numpy()
         chunk_tensors: list[torch.Tensor] = []
@@ -248,7 +254,7 @@ class MobilintWhisperDecoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
             slicer[seq_axis] = slice(cursor, chunk_end)
             chunk_hidden = hidden_states[tuple(slicer)]
             chunk_numpy = chunk_hidden.type(torch.float32).cpu().numpy()
-            chunk_result = mxq_model.infer(
+            chunk_result = infer(
                 [chunk_numpy, encoder_hidden_states_numpy], None, cursor
             )
             assert chunk_result is not None, "mxq infer result is None!"
@@ -296,6 +302,7 @@ class MobilintWhisperDecoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
         logits_list: list[torch.Tensor] = []
         logits_by_target_tokens: dict[tuple[int, tuple[int, ...]], torch.Tensor] = {}
         mxq_model = self.npu_backend.mxq_model
+        infer = self._timed_mxq_infer(mxq_model.infer, "decode") if self._count_npu_time else mxq_model.infer
         past_key_values.bind_active(mxq_model)
         trace_enabled = is_whisper_beam_debug_trace_enabled()
         for beam_index in range(batch_size):
@@ -356,7 +363,7 @@ class MobilintWhisperDecoder(MobilintModelMixin, MobilintWhisperPreTrainedModel)
                 chunk_end = min(chunk_cursor + resolved_chunk_size, suffix_length)
                 chunk_hidden = suffix_hidden_states[:, :, chunk_cursor:chunk_end, :]
                 chunk_numpy = chunk_hidden.type(torch.float32).cpu().numpy()
-                chunk_result = mxq_model.infer(
+                chunk_result = infer(
                     [chunk_numpy, encoder_hidden_states_numpy], None, current_prefix
                 )
                 assert chunk_result is not None, "mxq infer result is None!"
@@ -672,6 +679,34 @@ class MobilintWhisperForConditionalGeneration(
     def get_decoder(self):
         return self.model.get_decoder()
 
+    @contextmanager
+    def benchmark_npu_timing(self) -> Iterator[None]:
+        """Collect component timings for one synchronous ASR pipeline call."""
+        if self._count_npu_time:
+            raise RuntimeError("Whisper NPU timing is already active for this model.")
+        # A generation kwarg would miss Whisper's separate language-detection forward.
+        encoder, decoder = self.get_encoder(), self.get_decoder()
+        encoder.reset_npu_timing()
+        decoder.reset_npu_timing()
+        self._npu_decoder_steps = 0
+        self._count_npu_time = encoder._count_npu_time = decoder._count_npu_time = True
+        try:
+            yield
+        finally:
+            self._count_npu_time = encoder._count_npu_time = decoder._count_npu_time = False
+
+    def get_benchmark_npu_timing(self) -> dict[str, float | int]:
+        """Read the last ASR benchmark's component counters."""
+        encoder = self.get_encoder().get_npu_timing()
+        decoder = self.get_decoder().get_npu_timing()
+        return {
+            "encoder_npu_time_s": encoder["prefill_time"],
+            "encoder_npu_calls": encoder["prefill_calls"],
+            "decoder_npu_time_s": decoder["decode_time"],
+            "decoder_npu_calls": decoder["decode_calls"],
+            "decoder_steps": getattr(self, "_npu_decoder_steps", 0),
+        }
+
     def get_cache_mxq_model(self):
         return self.get_decoder().get_mxq_model()
 
@@ -740,6 +775,9 @@ class MobilintWhisperForConditionalGeneration(
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Prepare Whisper generation inputs while preserving Mobilint kwargs."""
+        if self._count_npu_time:
+            # One logical generation iteration, regardless of beam fan-out or MXQ chunks.
+            self._npu_decoder_steps += 1
         return super().prepare_inputs_for_generation(
             *args,
             count_npu_time=count_npu_time,

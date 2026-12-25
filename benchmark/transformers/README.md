@@ -345,6 +345,22 @@ Transcript normalization is intentionally benchmark-policy driven:
 This keeps the metric policy explicit without introducing a dataset- or model-specific text
 normalizer such as Whisper's English normalizer into every ASR benchmark path.
 
+To break down wall time for Mobilint Whisper, opt in to NPU timing in the ASR benchmark:
+
+```bash
+python -m benchmark.transformers.benchmark_automatic_speech_recognition_models \
+  --model mobilint/whisper-small --num-samples 1 --count-npu-time --save-samples
+```
+
+Read `asr.npu_timing` in the per-target JSON (sums across measured samples), or the same fields
+in `combined.csv` and `combined.md`. `--save-samples` adds `samples[].npu_timing`.
+The host time is wall time minus the two MXQ inference times, not CPU utilization. The timers
+surround blocking runtime calls (including runtime overhead inside `infer`). `decoder_steps`
+counts generation iterations, not beams, batch items, or physical calls. `decoder_npu_calls`
+counts the actual calls, including prompt chunks, language detection if used, and beam replays.
+Timing is off by default and only applies to Mobilint Whisper; warmup samples are not counted.
+Use a fresh `--output-dir` or omit `--skip-existing` when remeasuring to collect timing fields.
+
 Representative ASR metrics:
 
 - `wer`, `cer`: Accuracy metrics computed from the benchmark normalization policy above.
