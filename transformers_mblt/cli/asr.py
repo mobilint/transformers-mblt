@@ -76,15 +76,15 @@ def _load_asr_pipeline(args: argparse.Namespace) -> Any:
     model_type = getattr(config, "model_type", "")
     is_mobilint = model_type.startswith("mobilint-") or args.model.startswith("mobilint/")
     split_backends = isinstance(config, MobilintEncoderDecoderConfigMixin) or model_type == "mobilint-qwen3_asr"
-    if (args.encoder_core_mode or args.decoder_core_mode) and not split_backends:
-        raise ValueError("--encoder-core-mode and --decoder-core-mode require an encoder/decoder NPU model")
-    model_kwargs: dict[str, Any] = {}
-    if split_backends:
+    if model_type == "mobilint-lfm2_audio":
+        prefixes = ("encoder", "decoder", "depthformer")
+    elif split_backends:
         prefixes = ("encoder", "decoder")
-    elif model_type == "mobilint-lfm2_audio":
-        prefixes = ("encoder", "backbone", "depthformer")
     else:
         prefixes = ()
+    if (args.encoder_core_mode or args.decoder_core_mode) and not prefixes:
+        raise ValueError("--encoder-core-mode and --decoder-core-mode require an encoder/decoder NPU model")
+    model_kwargs: dict[str, Any] = {}
     if prefixes:
         apply_subconfig_core_mode_model_kwargs(
             model_kwargs,

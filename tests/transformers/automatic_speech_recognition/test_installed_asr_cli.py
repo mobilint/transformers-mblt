@@ -145,7 +145,10 @@ def test_installed_asr_measures_local_wav_repeats(
         assert all("npu_timing" not in item for item in payload["transcriptions"])
 
 
-def test_installed_asr_loads_split_npu_options(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("model_type", ["mobilint-qwen3_asr", "mobilint-lfm2_audio"])
+def test_installed_asr_loads_split_npu_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_type: str
+) -> None:
     import transformers
 
     import transformers_mblt
@@ -154,7 +157,7 @@ def test_installed_asr_loads_split_npu_options(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(
         transformers.AutoConfig,
         "from_pretrained",
-        lambda *args, **kwargs: SimpleNamespace(model_type="mobilint-qwen3_asr"),
+        lambda *args, **kwargs: SimpleNamespace(model_type=model_type),
     )
     captured = {}
 
@@ -184,6 +187,11 @@ def test_installed_asr_loads_split_npu_options(tmp_path: Path, monkeypatch: pyte
         ]
     )
     asr._load_asr_pipeline(args)
+    depthformer_options = (
+        {"depthformer_core_mode": "global8", "depthformer_target_clusters": [0, 1], "depthformer_dev_no": 2}
+        if model_type == "mobilint-lfm2_audio"
+        else {}
+    )
     assert captured == {
         "task": "automatic-speech-recognition",
         "model": str(tmp_path),
@@ -198,5 +206,6 @@ def test_installed_asr_loads_split_npu_options(tmp_path: Path, monkeypatch: pyte
             "decoder_core_mode": "single",
             "decoder_target_cores": ["0:0"],
             "decoder_dev_no": 2,
+            **depthformer_options,
         },
     }
