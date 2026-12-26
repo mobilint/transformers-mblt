@@ -427,6 +427,19 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         timing[f"{phase}_time"] = float(timing.get(f"{phase}_time", 0.0)) + float(elapsed)
         timing[f"{phase}_calls"] = int(timing.get(f"{phase}_calls", 0)) + 1
 
+    def _timed_mxq_infer(
+        self, infer: Callable[..., Any], phase: Literal["prefill", "decode"]
+    ) -> Callable[..., Any]:
+        """Wrap one blocking runtime call with the benchmark's NPU counters."""
+        def timed_infer(*args: Any) -> Any:
+            start = time.perf_counter()
+            try:
+                return infer(*args)
+            finally:
+                self._record_npu_timing(phase, time.perf_counter() - start)
+
+        return timed_infer
+
     def _warn_last_only_slow_path_once(self) -> None:
         """Emit a one-shot ``UserWarning`` when a call enters the last-only MXQ Path 3.
 
@@ -758,10 +771,14 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
     def mxq_forward(
         self,
         input: torch.Tensor,
+        *,
+        count_npu_time: bool = False,
     ):
         input_numpy = input.type(torch.float32).cpu().numpy()
 
-        result = self.get_mxq_model().infer([input_numpy])
+        mxq_model = self.get_mxq_model()
+        infer = self._timed_mxq_infer(mxq_model.infer, "prefill") if count_npu_time else mxq_model.infer
+        result = infer([input_numpy])
         assert result is not None, "mxq infer result is None!"
 
         output = torch.tensor(result[0], dtype=input.dtype, device=input.device)
@@ -2028,6 +2045,8 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
         encoder_hidden_states: torch.Tensor,
         past_key_values: Optional[MobilintCache],
         cache_position: torch.Tensor,
+        *,
+        count_npu_time: bool = False,
     ):
         # Cross-attention conditioned decoders (BLIP text head, and any future
         # encoder-decoder backend that inherits this default) always dispatch
@@ -2059,7 +2078,8 @@ class MobilintModelMixin(PretrainedOnlyMixin, PreTrainedModel):
 
         cache_size = 0 if past_key_values is None else past_key_values.get_seq_length()
 
-        result = mxq_model.infer([hidden_states_numpy, encoder_hidden_states_numpy], None, cache_size)
+        infer = self._timed_mxq_infer(mxq_model.infer, "decode") if count_npu_time else mxq_model.infer
+        result = infer([hidden_states_numpy, encoder_hidden_states_numpy], None, cache_size)
         assert result is not None, "mxq infer result is None!"
         logits_ndarray = result[0]
 

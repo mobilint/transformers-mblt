@@ -14,6 +14,9 @@ import types
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping, Sequence
 
+from transformers_mblt.utils.asr_benchmark import SampleTiming as SampleTiming
+from transformers_mblt.utils.asr_benchmark import summarize_asr_speed
+
 _WHITESPACE_RE = re.compile(r"\s+")
 _PUNCT_TRANSLATION = str.maketrans("", "", string.punctuation)
 
@@ -37,20 +40,6 @@ def _load_jiwer() -> types.ModuleType:
             "'pip install jiwer'."
         ) from exc
     return jiwer
-
-
-@dataclass
-class SampleTiming:
-    """One ASR sample's measured timing and decoding stats."""
-
-    sample_id: str
-    audio_duration_s: float
-    generate_time_s: float
-    num_generated_tokens: int
-    num_beams: int | None
-    reference: str
-    hypothesis: str
-    effective_generate_kwargs: dict[str, Any] | None = None
 
 
 @dataclass
@@ -202,13 +191,13 @@ def summarize_timings(timings: Sequence[SampleTiming], *, language: str = "en") 
         )
 
     latencies = sorted(float(item.generate_time_s) for item in timings)
-    total_audio_s = sum(float(item.audio_duration_s) for item in timings)
-    total_generate_s = sum(float(item.generate_time_s) for item in timings)
+    speed = summarize_asr_speed(timings)
+    total_audio_s = speed.total_audio_s
+    total_generate_s = speed.total_wall_time_s
     total_tokens = sum(int(item.num_generated_tokens) for item in timings)
     references = [item.reference for item in timings]
     hypotheses = [item.hypothesis for item in timings]
     word_error_rate, char_error_rate = compute_wer_cer(references, hypotheses, language=language)
-    rtf = _safe_div(total_generate_s, total_audio_s)
 
     return ASRMetricSummary(
         num_samples=len(timings),
@@ -220,8 +209,8 @@ def summarize_timings(timings: Sequence[SampleTiming], *, language: str = "en") 
         p50_latency_s=_percentile(latencies, 0.50),
         p95_latency_s=_percentile(latencies, 0.95),
         throughput_samples_per_s=_safe_div(float(len(timings)), total_generate_s),
-        rtf=rtf,
-        inverse_rtf=_safe_div(total_audio_s, total_generate_s),
+        rtf=speed.rtf,
+        inverse_rtf=speed.rtfx,
         decode_tokens_per_s=_safe_div(float(total_tokens), total_generate_s),
         avg_tokens_per_sample=_safe_div(float(total_tokens), float(len(timings))),
     )

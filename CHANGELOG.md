@@ -4,6 +4,9 @@
 
 ### Added
 
+- Add `transformers-mblt asr measure` for local WAV latency, RTF and RTFx with optional JSON output and
+  opt-in Whisper encoder/decoder NPU timing. The dataset ASR benchmark shares the measurement implementation.
+
 - Add `python -m scripts.quantize_embeddings SOURCE DESTINATION` for compatible single-sequence causal LMs.
   The local release stores a frozen INT8 token table, validates its scales against the MXQ at load time and
   returns floating-point logits without scaling the embedding rows again. Signed INT8 rows use serial chunked

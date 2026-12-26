@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Optional, Protocol, TypeAlias
 
@@ -54,6 +56,46 @@ class DeviceTracker(Protocol):
 
     def get_metric(self) -> RawDeviceMetricMap:
         """Return raw metrics from mblt-tracker."""
+
+
+def write_benchmark_json(path: str, payload: Any) -> None:
+    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, indent=2)
+
+
+def parse_target_cores(spec: str | None) -> list[str] | None:
+    if spec is None:
+        return None
+    text = spec.strip()
+    if not text:
+        return None
+    return [item.strip() for item in text.split(";") if item.strip()]
+
+
+def parse_target_clusters(spec: str | None) -> list[int | str] | None:
+    """Parse ``--target-clusters`` accepting canonical ``"d:c"`` and legacy bare ``"c"``.
+
+    Canonical fully-qualified entries (``"0:0"``) are preserved as strings so
+    :func:`_normalize_npu_target_kwargs` can dispatch them across devices;
+    legacy bare integers are still converted to ``int`` for backward
+    compatibility with configs that pin a single device via ``dev_no``.
+    """
+    if spec is None:
+        return None
+    text = spec.strip()
+    if not text:
+        return None
+    clusters: list = []
+    for item in text.split(";"):
+        item = item.strip()
+        if not item:
+            continue
+        if ":" in item:
+            clusters.append(item)
+        else:
+            clusters.append(int(item))
+    return clusters
 
 
 def parse_positive_int(spec: str) -> int:

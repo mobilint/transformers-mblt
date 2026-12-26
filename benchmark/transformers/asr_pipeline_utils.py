@@ -10,147 +10,10 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from benchmark.transformers.asr_metrics import SampleTiming, add_device_efficiency_metrics
+from benchmark.transformers.asr_metrics import add_device_efficiency_metrics
 from benchmark.transformers.asr_qwen_utils import QWEN_ASR_INSTALL_HINT
-
-
-def asr_pipeline_inputs(sample: Mapping[str, Any]) -> list[tuple[Any, dict[str, Any]]]:
-    """Build pipeline-compatible ASR inputs for one sample."""
-
-    audio = sample["audio"]
-    audio_array = audio["array"]
-    sampling_rate = int(audio["sampling_rate"])
-    return [({"raw": audio_array, "sampling_rate": sampling_rate}, {})]
-
-
-def extract_hypothesis_text(output: Any) -> str:
-    """Extract transcript text from heterogeneous ASR pipeline outputs."""
-
-    if isinstance(output, str):
-        return output
-    if isinstance(output, dict):
-        text = output.get("text")
-        if isinstance(text, str):
-            return text
-        chunks = output.get("chunks")
-        if isinstance(chunks, list):
-            parts: list[str] = []
-            for chunk in chunks:
-                if isinstance(chunk, dict):
-                    chunk_text = chunk.get("text")
-                    if isinstance(chunk_text, str) and chunk_text.strip():
-                        parts.append(chunk_text.strip())
-            if parts:
-                return " ".join(parts)
-    return str(output)
-
-
-def retryable_generate_kwargs(generate_kwargs: Mapping[str, Any]) -> list[dict[str, Any]]:
-    """Return retry variants that progressively drop optional kwargs."""
-
-    current = dict(generate_kwargs)
-    attempts = [dict(current)]
-    for key in ("task", "language", "return_timestamps", "early_stopping", "max_new_tokens", "num_beams"):
-        if key in current:
-            current = dict(current)
-            current.pop(key, None)
-            attempts.append(dict(current))
-    return attempts
-
-
-def is_retryable_generate_kwargs_error(exc: TypeError | ValueError) -> bool:
-    """Return whether an exception indicates unsupported pipeline kwargs."""
-
-    message = str(exc).lower()
-    known_kwargs = (
-        "task",
-        "language",
-        "return_timestamps",
-        "early_stopping",
-        "max_new_tokens",
-        "num_beams",
-        "generate_kwargs",
-    )
-    has_known_kwarg = any(keyword in message for keyword in known_kwargs)
-    has_unsupported_shape = any(keyword in message for keyword in ("unexpected keyword", "unsupported", "unused"))
-    return has_known_kwarg and has_unsupported_shape
-
-
-def extract_generated_token_count(pipe: Any, output: Any, text: str) -> int:
-    """Best-effort token count extraction for benchmark throughput reporting."""
-
-    if isinstance(output, dict):
-        for key in ("token_ids", "tokens", "generated_token_ids"):
-            value = output.get(key)
-            if isinstance(value, list):
-                return len(value)
-
-    def _extract_input_ids_length(encoded: Any) -> int | None:
-        if isinstance(encoded, Mapping):
-            input_ids = encoded.get("input_ids")
-        else:
-            input_ids = getattr(encoded, "input_ids", None)
-        if input_ids is None:
-            return None
-        try:
-            return len(input_ids)
-        except TypeError:
-            return None
-
-    processor = getattr(pipe, "processor", None)
-    candidates = [
-        getattr(pipe, "tokenizer", None),
-        getattr(processor, "tokenizer", None) if processor is not None else None,
-        processor,
-    ]
-    for tokenizer in candidates:
-        if not callable(tokenizer):
-            continue
-        try:
-            encoded = tokenizer(text, add_special_tokens=False)
-        except TypeError:
-            try:
-                encoded = tokenizer(text)
-            except (AttributeError, TypeError, ValueError, RuntimeError):
-                continue
-        except (AttributeError, ValueError, RuntimeError):
-            continue
-        input_ids_length = _extract_input_ids_length(encoded)
-        if input_ids_length is not None:
-            return input_ids_length
-    return len(text.split())
-
-
-def resolve_pipeline_num_beams(pipe: Any) -> int:
-    """Return the beam count that should be used for an ASR pipeline default.
-
-    Hugging Face's ASR pipeline installs its own default generation config with
-    ``num_beams=5``. For benchmarking, prefer the loaded model generation config
-    so omitted ``--num-beams`` values measure the model default instead of the
-    pipeline default. If no model value is available, fall back to greedy search.
-    """
-
-    model = getattr(pipe, "model", None)
-    model_generation_config = getattr(model, "generation_config", None)
-    model_num_beams = getattr(model_generation_config, "num_beams", None)
-    if model_num_beams is not None:
-        return int(model_num_beams)
-    return 1
-
-
-def configure_pipeline_num_beams_from_model(pipe: Any) -> Any:
-    """Align an ASR pipeline generation config beam count with the model default."""
-
-    generation_config = getattr(pipe, "generation_config", None)
-    if generation_config is not None:
-        generation_config.num_beams = resolve_pipeline_num_beams(pipe)
-    return pipe
-
-
-def _has_pipeline_generation_config(pipe: Any) -> bool:
-    """Return whether a pipeline exposes generation config defaults to generate calls."""
-
-    return getattr(pipe, "generation_config", None) is not None
+from transformers_mblt.cli.tps_table import SECTION_ASR_NPU_TIMING, iter_json_rows, json_key_for
+from transformers_mblt.utils.asr_benchmark import build_transformers_asr_pipeline
 
 
 def build_asr_pipeline(
@@ -208,132 +71,20 @@ def build_asr_pipeline(
         move_native_qwen3_asr_to_device(pipe, device=device, device_map=device_map)
         return configure_native_qwen3_asr_generate(pipe, resolved_native_generate_kwargs)
 
-    # A Mobilint Qwen3-ASR target loads through transformers-mblt's vendored backend, which registers itself; only
-    # the original-model baseline above needs the upstream qwen-asr package.
-    kwargs: dict[str, Any] = {
-        "task": "automatic-speech-recognition",
-        "model": target.model_id,
-        "trust_remote_code": trust_remote_code,
-    }
-    if revision:
-        kwargs["revision"] = revision
-    if device is not None:
-        kwargs["device"] = device
-    if device_map:
-        kwargs["device_map"] = device_map
-    model_kwargs: dict[str, Any] = {}
     model_kwargs = apply_asr_core_mode_model_kwargs(
-        model_kwargs,
-        target.model_id,
-        core_mode,
-        encoder_core_mode=encoder_core_mode,
-        decoder_core_mode=decoder_core_mode,
+        {}, target.model_id, core_mode, encoder_core_mode=encoder_core_mode, decoder_core_mode=decoder_core_mode
     )
     if target.mxq_path:
         model_kwargs["mxq_path"] = target.mxq_path
-    if model_kwargs:
-        kwargs["model_kwargs"] = model_kwargs
-    if dtype:
-        kwargs["dtype"] = dtype
-        try:
-            return configure_pipeline_num_beams_from_model(hf_pipeline(**kwargs))
-        except TypeError:
-            kwargs.pop("dtype", None)
-            kwargs["torch_dtype"] = dtype
-            return configure_pipeline_num_beams_from_model(hf_pipeline(**kwargs))
-    return configure_pipeline_num_beams_from_model(hf_pipeline(**kwargs))
-
-
-def run_one_sample(
-    *,
-    pipe: Any,
-    sample: Mapping[str, Any],
-    generate_kwargs: Mapping[str, Any],
-    native_language: str | None,
-    time_module: Any,
-    supports_native_transcribe_language: Any,
-    pipeline_inputs_builder: Any,
-    pipeline_call_kwargs_builder: Any,
-    retryable_generate_kwargs_builder: Any,
-    retryable_error_checker: Any,
-    hypothesis_text_extractor: Any,
-    generated_token_count_extractor: Any,
-) -> SampleTiming:
-    """Execute one ASR sample through a pipeline/native backend."""
-
-    audio = sample["audio"]
-    audio_array = audio["array"]
-    sampling_rate = int(audio["sampling_rate"])
-    start = time_module.perf_counter()
-
-    if hasattr(pipe, "transcribe"):
-        transcribe_kwargs: dict[str, Any] = {"audio": (audio_array, sampling_rate)}
-        if native_language is not None and supports_native_transcribe_language(pipe):
-            transcribe_kwargs["language"] = native_language
-        results = pipe.transcribe(**transcribe_kwargs)
-        if not results:
-            raise RuntimeError("Qwen3-ASR native transcribe returned no results.")
-        elapsed = time_module.perf_counter() - start
-        hypothesis_raw = str(results[0].text)
-        token_count = generated_token_count_extractor(pipe, results[0], hypothesis_raw)
-        return SampleTiming(
-            sample_id=str(sample["id"]),
-            audio_duration_s=float(len(audio_array)) / float(sampling_rate),
-            generate_time_s=float(elapsed),
-            num_generated_tokens=int(token_count),
-            num_beams=(int(generate_kwargs["num_beams"]) if generate_kwargs.get("num_beams") is not None else None),
-            reference=str(sample["reference"]),
-            hypothesis=hypothesis_raw,
-        )
-
-    output = None
-    last_error: BaseException | None = None
-    effective_generate_kwargs: dict[str, Any] | None = None
-    for pipeline_input, extra_kwargs in pipeline_inputs_builder(sample):
-        for attempt_kwargs in retryable_generate_kwargs_builder(generate_kwargs):
-            try:
-                output = pipe(
-                    pipeline_input,
-                    **extra_kwargs,
-                    **pipeline_call_kwargs_builder(attempt_kwargs),
-                )
-                effective_generate_kwargs = dict(attempt_kwargs)
-                if _has_pipeline_generation_config(pipe):
-                    effective_generate_kwargs.setdefault("num_beams", resolve_pipeline_num_beams(pipe))
-                break
-            except TypeError as exc:
-                if retryable_error_checker(exc):
-                    last_error = exc
-                    continue
-                raise
-            except ValueError as exc:
-                if retryable_error_checker(exc):
-                    last_error = exc
-                    continue
-                raise
-        if output is not None:
-            break
-    if output is None:
-        if last_error is not None:
-            raise last_error
-        raise RuntimeError("ASR pipeline produced no output.")
-    elapsed = time_module.perf_counter() - start
-    hypothesis_raw = hypothesis_text_extractor(output)
-    token_count = generated_token_count_extractor(pipe, output, hypothesis_raw)
-    effective_num_beams = (
-        int(effective_generate_kwargs["num_beams"])
-        if effective_generate_kwargs is not None and effective_generate_kwargs.get("num_beams") is not None
-        else None
-    )
-    return SampleTiming(
-        sample_id=str(sample["id"]),
-        audio_duration_s=float(len(audio_array)) / float(sampling_rate),
-        generate_time_s=float(elapsed),
-        num_generated_tokens=int(token_count),
-        num_beams=effective_num_beams,
-        reference=str(sample["reference"]),
-        hypothesis=hypothesis_raw,
-        effective_generate_kwargs=effective_generate_kwargs,
+    return build_transformers_asr_pipeline(
+        hf_pipeline,
+        model=target.model_id,
+        revision=revision,
+        device=device,
+        device_map=device_map,
+        dtype=dtype,
+        trust_remote_code=trust_remote_code,
+        model_kwargs=model_kwargs,
     )
 
 
@@ -357,6 +108,9 @@ def write_combined_outputs(
     rows: list[dict[str, Any]] = []
     status_rows: list[list[Any]] = []
     summary_field_names = {field.name for field in dataclasses.fields(asr_metric_summary_cls)}
+    npu_timing_keys = [
+        json_key_for(column, SECTION_ASR_NPU_TIMING) for column in iter_json_rows(SECTION_ASR_NPU_TIMING)
+    ]
     for path in sorted(output_dir.glob("*.json")):
         if path.name == host_pc_info_filename:
             continue
@@ -395,14 +149,11 @@ def write_combined_outputs(
         device_metric = add_device_efficiency_metrics(asr, device_metric)
         payload_num_beams = payload.get("num_beams")
         row_num_beams = int(payload_num_beams) if isinstance(payload_num_beams, int) else None
-        rows.append(
-            format_metrics_row_func(
-                str(payload.get("model", path.stem)),
-                row_num_beams,
-                summary,
-                device_metric,
-            )
-        )
+        row = format_metrics_row_func(str(payload.get("model", path.stem)), row_num_beams, summary, device_metric)
+        npu_timing = asr.get("npu_timing")
+        if isinstance(npu_timing, dict):
+            row.update({key: npu_timing[key] for key in npu_timing_keys if key in npu_timing})
+        rows.append(row)
 
     combined_csv = output_dir / "combined.csv"
     combined_md = output_dir / "combined.md"
@@ -421,6 +172,7 @@ def write_combined_outputs(
             for row in rows:
                 writer.writerow({key: ("" if value is None else value) for key, value in row.items()})
 
+        npu_timing_keys = [key for key in npu_timing_keys if key in seen_headers]
         markdown_rows = []
         for row in rows:
             markdown_rows.append(
@@ -437,6 +189,7 @@ def write_combined_outputs(
                     "" if row.get("sec_per_j") is None else f"{float(row['sec_per_j']):.4f}",
                     "" if row.get("j_per_sec") is None else f"{float(row['j_per_sec']):.6f}",
                     f"{float(row.get('decode_tokens_per_s', 0.0)):.4f}",
+                    *[f"{row[key]:.6g}" if row.get(key) is not None else "" for key in npu_timing_keys],
                 ]
             )
         combined_md.write_text(
@@ -454,6 +207,7 @@ def write_combined_outputs(
                     "sec/J",
                     "J/sec",
                     "decode_tokens_per_s",
+                    *npu_timing_keys,
                 ],
                 markdown_rows,
             ),

@@ -1190,6 +1190,32 @@ Transformers backends when applicable. Supported chat options therefore follow t
 transformers-mblt chat mobilint/Llama-3.2-1B-Instruct --trust-remote-code
 ```
 
+## ASR Benchmark CLI
+
+`transformers-mblt asr measure` accepts a Hugging Face model ID or a local runtime model directory
+and one or more local PCM or floating-point WAV files. No dataset is loaded. For Whisper, use clips
+at most as long as the feature extractor's window (usually 30 seconds).
+
+```bash
+transformers-mblt asr measure --model ./whisper-runtime --audio first.wav second.wav \
+  --warmup 1 --repeat 3 --encoder-core-mode single --decoder-core-mode global8 --dev-no 0 \
+  --count-npu-time --json asr.json
+```
+
+Each pass transcribes every file once, in order. Model loading, WAV decoding/resampling, and warmup
+are outside the measured intervals. The table and JSON report the summed audio duration
+(`total_audio_s`), summed transcription wall time (`total_wall_time_s`), `rtf` (wall / audio),
+`rtfx` (audio / wall), and the latency of each transcription (`transcriptions[].latency_s`).
+
+With Mobilint Whisper and `--count-npu-time`, the JSON includes `npu_timing` for the run and for each
+transcription. `encoder_npu_time_s` and `decoder_npu_time_s` time blocking MXQ calls; `host_time_s`
+is the remaining elapsed time, not CPU utilization. Actual MXQ calls (`encoder_npu_calls` and
+`decoder_npu_calls`) are distinct from logical generation iterations (`decoder_steps`). The JSON also
+reports `encoder_to_decoder_npu_time_ratio` and `decoder_npu_time_per_step_s` when defined. The
+option is off by default and does not affect regular pipeline or `generate()` calls.
+
+Use `transformers-mblt asr measure --help` for Hub revision, pipeline device/dtype, and NPU core options.
+
 ## TPS Benchmark CLI
 
 You can run TPS benchmarks from the CLI.

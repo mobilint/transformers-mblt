@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -1162,6 +1163,99 @@ def test_write_combined_outputs_writes_aggregate_files(tmp_path: Path, monkeypat
     assert (tmp_path / "combined.csv").is_file()
     assert (tmp_path / "combined.md").is_file()
     assert (tmp_path / "summary.md").is_file()
+
+
+@pytest.mark.parametrize("count_npu_time", [False, True])
+def test_whisper_component_timing_cli_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count_npu_time: bool
+) -> None:
+    class FakeWhisper:
+        timing_active = False
+
+        @contextmanager
+        def benchmark_npu_timing(self):
+            self.timing_active = True
+            try:
+                yield
+            finally:
+                self.timing_active = False
+
+        def get_benchmark_npu_timing(self) -> dict[str, int | float]:
+            return {
+                "encoder_npu_time_s": 0.125,
+                "encoder_npu_calls": 1,
+                "decoder_npu_time_s": 0.25,
+                "decoder_npu_calls": 4,
+                "decoder_steps": 2,
+            }
+
+    class FakePipeline:
+        model = FakeWhisper()
+
+        def __call__(self, pipeline_input, **kwargs):
+            assert self.model.timing_active is count_npu_time
+            return {"text": "hello"}
+
+    pipe = FakePipeline()
+    argv = ["--save-samples"] + (["--count-npu-time"] if count_npu_time else [])
+    args = asr_bench._parse_args(argv)
+    args.device_backend = "none"
+    clock = iter([10.0, 10.5, 11.0, 11.5])
+    monkeypatch.setattr(asr_bench, "time", type("Clock", (), {"perf_counter": staticmethod(lambda: next(clock))}))
+    monkeypatch.setattr(asr_bench, "_make_rtf_chart", lambda *args, **kwargs: None)
+    target = asr_bench.ASRBenchmarkTarget(
+        model_id="mobilint/whisper-small",
+        revision_candidates=[None],
+        label="mobilint/whisper-small",
+        base="mobilint__whisper-small",
+        mxq_path=None,
+        is_original=False,
+    )
+    samples = [
+        {
+            "id": str(index),
+            "audio": {"array": np.zeros(16000, dtype=np.float32), "sampling_rate": 16000},
+            "reference": "hello",
+        }
+        for index in range(2)
+    ]
+    timings, _, _ = asr_bench._measure_target(target.model_id, args, pipe, samples, {})
+    assert not pipe.model.timing_active
+    summary = asr_bench.ASRMetricSummary(2, 2.0, 1.0, 0.0, 0.0, 0.5, 0.5, 0.5, 2.0, 0.5, 2.0, 2.0, 1.0)
+    out_path = tmp_path / "whisper.json"
+    asr_bench._write_target_json(
+        out_path,
+        target=target,
+        label=target.label,
+        args=args,
+        revision=None,
+        core_mode=None,
+        summary=summary,
+        device_metric={},
+        device_trace={},
+        sample_timings=timings,
+    )
+    asr_bench._write_combined_outputs(tmp_path)
+    payload = asr_bench.json.loads(out_path.read_text(encoding="utf-8"))
+    markdown = (tmp_path / "combined.md").read_text(encoding="utf-8")
+    csv_header = (tmp_path / "combined.csv").read_text(encoding="utf-8").splitlines()[0]
+    if count_npu_time:
+        assert payload["asr"]["npu_timing"] == {
+            "encoder_npu_time_s": 0.25,
+            "encoder_npu_calls": 2,
+            "decoder_npu_time_s": 0.5,
+            "decoder_npu_calls": 8,
+            "decoder_steps": 4,
+            "total_wall_time_s": 1.0,
+            "host_time_s": 0.25,
+            "encoder_to_decoder_npu_time_ratio": 0.5,
+            "decoder_npu_time_per_step_s": 0.125,
+        }
+        assert payload["samples"][0]["npu_timing"]["host_time_s"] == 0.125
+        assert "decoder_steps" in markdown and "decoder_steps" in csv_header
+    else:
+        assert "npu_timing" not in payload["asr"] and "npu_timing" not in payload["samples"][0]
+        assert "decoder_steps" not in markdown and "decoder_steps" not in csv_header
 
 
 def test_write_target_json_records_schema_and_generate_kwargs(tmp_path: Path) -> None:

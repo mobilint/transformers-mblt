@@ -35,6 +35,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Optional, Sequence
 
+SECTION_ASR_MEASURE = "asr_measure"
+SECTION_ASR_NPU_TIMING = "asr_npu_timing"
 SECTION_LLM_MEASURE = "llm_measure"
 SECTION_LLM_SWEEP = "llm_sweep"
 SECTION_VLM_MEASURE = "vlm_measure"
@@ -595,6 +597,24 @@ def _total_measure_from_run(obj: Any) -> Optional[float]:
 
 
 TPS_TABLE_SPEC: list[TpsRow] = [
+    *(
+        _row(key, key, unit, (SECTION_ASR_MEASURE,), from_run=_direct_attr(key))
+        for key, unit in (("total_audio_s", "s"), ("total_wall_time_s", "s"), ("rtf", "ratio"), ("rtfx", "ratio"))
+    ),
+    *(
+        _row(key, key, unit, (SECTION_ASR_NPU_TIMING,), from_run=_direct_attr(key))
+        for key, unit in (
+            ("encoder_npu_time_s", "s"),
+            ("encoder_npu_calls", "calls"),
+            ("decoder_npu_time_s", "s"),
+            ("decoder_npu_calls", "calls"),
+            ("decoder_steps", "steps"),
+            ("total_wall_time_s", "s"),
+            ("host_time_s", "s"),
+            ("encoder_to_decoder_npu_time_ratio", "ratio"),
+            ("decoder_npu_time_per_step_s", "s/step"),
+        )
+    ),
     # --- Vision throughput/latency (VLM measure + VLM sweep vision) ---
     _row(
         "vision_encode",

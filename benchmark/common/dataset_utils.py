@@ -8,34 +8,10 @@ from __future__ import annotations
 
 import io
 import itertools
-import math
 from collections.abc import Iterable, Iterator
 from typing import Any, Mapping
 
-
-def resample_audio(audio_array: Any, source_rate: int, target_rate: int = 16000) -> Any:
-    """Resample mono audio with a polyphase filter.
-
-    Args:
-        audio_array: Mono float audio samples.
-        source_rate: Original sampling rate.
-        target_rate: Desired sampling rate.
-
-    Returns:
-        Resampled mono audio array.
-    """
-
-    import numpy as np
-    from scipy.signal import resample_poly
-
-    if int(source_rate) == int(target_rate):
-        return np.asarray(audio_array, dtype=np.float32)
-
-    divisor = math.gcd(int(source_rate), int(target_rate))
-    up = int(target_rate) // divisor
-    down = int(source_rate) // divisor
-    resampled = resample_poly(np.asarray(audio_array, dtype=np.float32), up, down)
-    return np.asarray(resampled, dtype=np.float32)
+from transformers_mblt.utils.asr_benchmark import resample_audio as resample_audio
 
 
 def load_streaming_audio_text_samples(

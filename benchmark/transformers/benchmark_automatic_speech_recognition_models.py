@@ -46,20 +46,7 @@ from benchmark.transformers.asr_metrics import (
 )
 from benchmark.transformers.asr_output_utils import make_rtf_chart as _make_rtf_chart_shared
 from benchmark.transformers.asr_output_utils import write_combined_outputs as _write_combined_outputs_shared
-from benchmark.transformers.asr_pipeline_utils import asr_pipeline_inputs as _asr_pipeline_inputs_shared
 from benchmark.transformers.asr_pipeline_utils import build_asr_pipeline as _build_asr_pipeline_shared
-from benchmark.transformers.asr_pipeline_utils import (  # noqa: F401
-    configure_pipeline_num_beams_from_model as _configure_pipeline_num_beams_from_model,
-)
-from benchmark.transformers.asr_pipeline_utils import (
-    extract_generated_token_count as _extract_generated_token_count_shared,
-)
-from benchmark.transformers.asr_pipeline_utils import extract_hypothesis_text as _extract_hypothesis_text_shared
-from benchmark.transformers.asr_pipeline_utils import (
-    is_retryable_generate_kwargs_error as _is_retryable_generate_kwargs_error_shared,
-)
-from benchmark.transformers.asr_pipeline_utils import retryable_generate_kwargs as _retryable_generate_kwargs_shared
-from benchmark.transformers.asr_pipeline_utils import run_one_sample as _run_one_sample_shared
 from benchmark.transformers.asr_qwen_utils import (  # noqa: F401
     configure_native_qwen3_asr_generate as _configure_native_qwen3_asr_generate,
 )
@@ -97,6 +84,21 @@ from benchmark.transformers.benchmark_target_utils import (
 )
 from benchmark.transformers.benchmark_target_utils import revision_exists as _revision_exists_shared
 from benchmark.transformers.benchmark_target_utils import select_revision as _select_revision_shared
+from transformers_mblt.cli.tps_table import SECTION_ASR_NPU_TIMING, render_run_json
+from transformers_mblt.utils.asr_benchmark import ASRNPUTiming, asr_pipeline_call_kwargs, measure_asr_sample
+from transformers_mblt.utils.asr_benchmark import asr_pipeline_inputs as _asr_pipeline_inputs_shared
+from transformers_mblt.utils.asr_benchmark import (  # noqa: F401
+    configure_pipeline_num_beams_from_model as _configure_pipeline_num_beams_from_model,
+)
+from transformers_mblt.utils.asr_benchmark import (
+    extract_generated_token_count as _extract_generated_token_count_shared,
+)
+from transformers_mblt.utils.asr_benchmark import extract_hypothesis_text as _extract_hypothesis_text_shared
+from transformers_mblt.utils.asr_benchmark import (
+    is_retryable_generate_kwargs_error as _is_retryable_generate_kwargs_error_shared,
+)
+from transformers_mblt.utils.asr_benchmark import retryable_generate_kwargs as _retryable_generate_kwargs_shared
+from transformers_mblt.utils.asr_benchmark import run_one_sample as _run_one_sample_shared
 from transformers_mblt.utils.benchmark_cli_common import (
     CORE_MODE_CHOICES as _CORE_MODE_CHOICES_COMMON,
 )
@@ -295,7 +297,7 @@ def _optional_generate_kwargs_for_model(args: argparse.Namespace, model_id: str)
 
 
 def _asr_pipeline_call_kwargs(generate_kwargs: Mapping[str, Any]) -> dict[str, Any]:
-    return {"generate_kwargs": dict(generate_kwargs)} if generate_kwargs else {}
+    return asr_pipeline_call_kwargs(generate_kwargs)
 
 
 def _asr_pipeline_inputs(sample: Mapping[str, Any]) -> list[tuple[Any, dict[str, Any]]]:
@@ -453,6 +455,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=2,
         help="number of additional warmup samples consumed before measured samples",
+    )
+    parser.add_argument(
+        "--count-npu-time",
+        action="store_true",
+        help="report encoder and decoder NPU time for Mobilint Whisper (off by default)",
     )
     parser.add_argument("--seed", type=int, default=0, help="dataset shuffle seed")
     parser.add_argument(
@@ -858,6 +865,7 @@ def _run_one_sample(
         pipeline_call_kwargs_builder=_asr_pipeline_call_kwargs,
         retryable_generate_kwargs_builder=_retryable_generate_kwargs,
         retryable_error_checker=_is_retryable_generate_kwargs_error,
+        retry_optional_kwargs=True,
         hypothesis_text_extractor=_extract_hypothesis_text,
         generated_token_count_extractor=_extract_generated_token_count,
     )
@@ -917,7 +925,16 @@ def _measure_target(
                             f"duration_s={_sample_audio_duration_s(sample):.2f}"
                         )
                         continue
-                    timings.append(_run_one_sample(pipe, sample, generate_kwargs, native_language=native_language))
+                    timings.append(
+                        measure_asr_sample(
+                            pipe,
+                            sample,
+                            generate_kwargs,
+                            count_npu_time=target_args.count_npu_time,
+                            transcribe=_run_one_sample,
+                            native_language=native_language,
+                        )
+                    )
                     progress_bar.update(1)
         finally:
             stop_qbruntime_trace(trace_handle)
@@ -976,8 +993,17 @@ def _write_target_json(
     effective_generate_kwargs = [item for item in effective_generate_kwargs if item is not None]
     if effective_generate_kwargs:
         payload["effective_generate_kwargs"] = effective_generate_kwargs[0]
+    npu_timing = ASRNPUTiming.sum_samples(sample_timings)
+    if npu_timing is not None:
+        payload["asr"]["npu_timing"] = render_run_json(SECTION_ASR_NPU_TIMING, npu_timing)
     if args.save_samples:
-        payload["samples"] = [asdict(item) for item in sample_timings]
+        payload["samples"] = []
+        for item in sample_timings:
+            sample_json = asdict(item)
+            sample_json.pop("npu_timing")
+            if item.npu_timing is not None:
+                sample_json["npu_timing"] = render_run_json(SECTION_ASR_NPU_TIMING, item.npu_timing)
+            payload["samples"].append(sample_json)
     with out_path.open("w", encoding="utf-8") as file:
         json.dump(payload, file, indent=2, ensure_ascii=False)
 

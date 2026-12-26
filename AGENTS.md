@@ -110,7 +110,7 @@ Ownership boundary:
 
 ## CLI Contract
 
-- `transformers-mblt` (`transformers_mblt.cli:main`) provides `list`, `tps measure|sweep`, and the
+- `transformers-mblt` (`transformers_mblt.cli:main`) provides `list`, `tps measure|sweep`, `asr measure`, and the
   passthrough commands in `cli/transformers_compat.py::TRANSFORMERS_CLI_COMMANDS`. Passthrough is
   dispatched before argparse runs.
 - Model Zoo will bridge `build_parser`, `add_tps_parser`, `add_list_parser`,
