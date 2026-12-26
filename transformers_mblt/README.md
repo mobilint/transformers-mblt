@@ -1199,7 +1199,7 @@ at most as long as the feature extractor's window (usually 30 seconds).
 ```bash
 transformers-mblt asr measure --model ./whisper-runtime --audio first.wav second.wav \
   --warmup 1 --repeat 3 --encoder-core-mode single --decoder-core-mode global8 --dev-no 0 \
-  --count-npu-time --json asr.json
+  --language en --task transcribe --num-beams 1 --count-npu-time --json asr.json
 ```
 
 Each pass transcribes every file once, in order. Model loading, WAV decoding/resampling, and warmup
@@ -1207,12 +1207,22 @@ are outside the measured intervals. The table and JSON report the summed audio d
 (`total_audio_s`), summed transcription wall time (`total_wall_time_s`), `rtf` (wall / audio),
 `rtfx` (audio / wall), and the latency of each transcription (`transcriptions[].latency_s`).
 
+On multilingual Whisper, set `--language` (for example `en`) to avoid automatic language detection,
+and `--task transcribe` or `--task translate` to select decoding. Omitting them preserves the model's
+behavior. The JSON records `language`, `task`, and `num_beams`; a `null` language or task means no
+explicit setting was applied, not a detected language. English-only Whisper models reject these
+language/task overrides.
+
 With Mobilint Whisper and `--count-npu-time`, the JSON includes `npu_timing` for the run and for each
 transcription. `encoder_npu_time_s` and `decoder_npu_time_s` time blocking MXQ calls; `host_time_s`
 is the remaining elapsed time, not CPU utilization. Actual MXQ calls (`encoder_npu_calls` and
 `decoder_npu_calls`) are distinct from logical generation iterations (`decoder_steps`). The JSON also
-reports `encoder_to_decoder_npu_time_ratio` and `decoder_npu_time_per_step_s` when defined. The
-option is off by default and does not affect regular pipeline or `generate()` calls.
+reports `encoder_to_decoder_npu_time_ratio` and `decoder_npu_time_per_step_s` when defined.
+`npu_time_share` is combined NPU time divided by wall time. `encoder_npu_time_share`,
+`decoder_npu_time_share`, and `host_time_share` divide the same wall time and sum to 1 (up to rounding).
+For each transcription the denominator is `latency_s`; for the run it is `total_wall_time_s`.
+The JSON uses fractions (0.2 means 20%) and reports `null` for these four fields if wall time is zero.
+The option is off by default and does not affect regular pipeline or `generate()` calls.
 
 Use `transformers-mblt asr measure --help` for Hub revision, pipeline device/dtype, and NPU core options.
 

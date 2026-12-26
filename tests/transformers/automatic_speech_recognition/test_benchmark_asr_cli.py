@@ -1248,14 +1248,20 @@ def test_whisper_component_timing_cli_outputs(
             "decoder_steps": 4,
             "total_wall_time_s": 1.0,
             "host_time_s": 0.25,
+            "npu_time_share": 0.75,
+            "encoder_npu_time_share": 0.25,
+            "decoder_npu_time_share": 0.5,
+            "host_time_share": 0.25,
             "encoder_to_decoder_npu_time_ratio": 0.5,
             "decoder_npu_time_per_step_s": 0.125,
         }
         assert payload["samples"][0]["npu_timing"]["host_time_s"] == 0.125
-        assert "decoder_steps" in markdown and "decoder_steps" in csv_header
+        assert payload["samples"][0]["npu_timing"]["npu_time_share"] == 0.75
+        for key in ("npu_time_share", "encoder_npu_time_share", "decoder_npu_time_share", "host_time_share"):
+            assert key in markdown and key in csv_header
     else:
         assert "npu_timing" not in payload["asr"] and "npu_timing" not in payload["samples"][0]
-        assert "decoder_steps" not in markdown and "decoder_steps" not in csv_header
+        assert "npu_time_share" not in markdown and "npu_time_share" not in csv_header
 
 
 def test_write_target_json_records_schema_and_generate_kwargs(tmp_path: Path) -> None:

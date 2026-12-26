@@ -126,7 +126,7 @@ For ASR speed on local WAVs, use the installed command (no dataset download):
 
 ```bash
 transformers-mblt asr measure --model ./whisper-runtime --audio clip.wav \
-  --warmup 1 --repeat 5 --count-npu-time --json asr.json
+  --warmup 1 --repeat 5 --language en --task transcribe --num-beams 1 --count-npu-time --json asr.json
 ```
 
 See the [ASR CLI reference](transformers_mblt/README.md#asr-benchmark-cli) for timing fields and NPU options.
