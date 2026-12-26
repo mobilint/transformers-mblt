@@ -122,6 +122,15 @@ transformers-mblt tps sweep --model mobilint/Llama-3.2-1B-Instruct \
 `python -m transformers_mblt.cli` is equivalent to `transformers-mblt`. Run
 `transformers-mblt tps measure --help` for the EAGLE-3, VLM, and per-backend core-mode options.
 
+For ASR speed on local WAVs, use the installed command (no dataset download):
+
+```bash
+transformers-mblt asr measure --model ./whisper-runtime --audio clip.wav \
+  --warmup 1 --repeat 5 --count-npu-time --json asr.json
+```
+
+See the [ASR CLI reference](transformers_mblt/README.md#asr-benchmark-cli) for timing fields and NPU options.
+
 ## Using with mblt-model-zoo
 
 This package replaces `mblt_model_zoo.hf_transformers`, and `mblt-model-zoo` is moving to depend on it. The

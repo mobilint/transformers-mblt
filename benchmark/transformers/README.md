@@ -288,6 +288,10 @@ core-mode sweeps, result table generation, and chart generation.
 
 ### Benchmark Automatic Speech Recognition Models
 
+For a speed-only run on local WAV files, use the installed
+[`transformers-mblt asr measure`](../../transformers_mblt/README.md#asr-benchmark-cli) command instead.
+The script below adds dataset loading, accuracy metrics, and multi-model comparisons.
+
 `benchmark_automatic_speech_recognition_models.py` evaluates Hugging Face Transformers
 `automatic-speech-recognition` pipeline-compatible models on LibriSpeech and reports both accuracy
 and speed metrics. You can rerun the script with different `--num-beams` values to compare greedy

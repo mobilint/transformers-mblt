@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import sys
 
+from .asr import add_asr_parser
 from .list import add_list_parser
 from .tps import add_tps_parser
 from .transformers_compat import dispatch_transformers_cli, is_transformers_cli_command
@@ -22,6 +23,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     add_list_parser(commands_parser)
     add_tps_parser(commands_parser)
+    add_asr_parser(commands_parser)
 
     return parser
 

@@ -84,6 +84,8 @@ from transformers_mblt.utils.benchmark_cli_common import (
 from transformers_mblt.utils.benchmark_cli_common import (
     parse_positive_int_optional as _parse_positive_int_optional_common,
 )
+from transformers_mblt.utils.benchmark_cli_common import parse_target_clusters as _parse_target_clusters
+from transformers_mblt.utils.benchmark_cli_common import parse_target_cores as _parse_target_cores
 from transformers_mblt.utils.benchmark_cli_common import (
     print_device_status as _print_device_status_common,
 )
@@ -99,6 +101,7 @@ from transformers_mblt.utils.benchmark_cli_common import (
 from transformers_mblt.utils.benchmark_cli_common import (
     weighted_two as _weighted_two_common,
 )
+from transformers_mblt.utils.benchmark_cli_common import write_benchmark_json as _write_json
 from transformers_mblt.utils.core_mode import config_core_mode_candidates as _config_core_mode_candidates_common
 from transformers_mblt.utils.core_mode import normalize_config_core_mode as _normalize_config_core_mode_common
 
@@ -423,40 +426,6 @@ def _parse_dev_no(spec: Union[str, None]) -> Union[int, list[int], None]:
     if len(values) == 1:
         return values[0]
     return values
-
-
-def _parse_target_cores(spec: Union[str, None]) -> Union[list[str], None]:
-    if spec is None:
-        return None
-    text = spec.strip()
-    if not text:
-        return None
-    return [item.strip() for item in text.split(";") if item.strip()]
-
-
-def _parse_target_clusters(spec: Union[str, None]) -> Union[list, None]:
-    """Parse ``--target-clusters`` accepting canonical ``"d:c"`` and legacy bare ``"c"``.
-
-    Canonical fully-qualified entries (``"0:0"``) are preserved as strings so
-    :func:`_normalize_npu_target_kwargs` can dispatch them across devices;
-    legacy bare integers are still converted to ``int`` for backward
-    compatibility with configs that pin a single device via ``dev_no``.
-    """
-    if spec is None:
-        return None
-    text = spec.strip()
-    if not text:
-        return None
-    clusters: list = []
-    for item in text.split(";"):
-        item = item.strip()
-        if not item:
-            continue
-        if ":" in item:
-            clusters.append(item)
-        else:
-            clusters.append(int(item))
-    return clusters
 
 
 def _is_vlm_task(task: str) -> bool:
@@ -1631,26 +1600,13 @@ def _is_mobilint_model_target(
     return isinstance(config, mixins)
 
 
-def _resolve_asr_pipeline_num_beams(pipeline: Any) -> int:
-    """Return the ASR pipeline beam count from the model config, falling back to greedy search."""
-
-    model = getattr(pipeline, "model", None)
-    generation_config = getattr(model, "generation_config", None)
-    num_beams = getattr(generation_config, "num_beams", None)
-    if num_beams is not None:
-        return int(num_beams)
-    return 1
-
-
 def _configure_asr_pipeline_num_beams(task: str, pipeline: Any) -> Any:
     """Prevent Transformers ASR pipeline defaults from overriding model beam defaults."""
-
     if task != "automatic-speech-recognition":
         return pipeline
-    generation_config = getattr(pipeline, "generation_config", None)
-    if generation_config is not None:
-        generation_config.num_beams = _resolve_asr_pipeline_num_beams(pipeline)
-    return pipeline
+    from ..utils.asr_benchmark import configure_pipeline_num_beams_from_model
+
+    return configure_pipeline_num_beams_from_model(pipeline)
 
 
 def _apply_eagle3_generation_overrides(pipeline: Any, eagle3_options: Eagle3PipelineOptions) -> None:
@@ -2176,12 +2132,6 @@ def _iter_rows_for_csv(result: Any) -> Iterable[dict[str, Any]]:
             "avg_npu_token_latency_ms": avg_npu * 1000.0 if avg_npu is not None else None,
             "avg_npu_token_latency_pct": npu_latency_pct(avg_total, avg_npu),
         }
-
-
-def _write_json(path: str, payload: Any) -> None:
-    os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
 
 
 def _write_csv(path: str, rows: Sequence[dict[str, Any]]) -> None:
