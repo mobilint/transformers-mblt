@@ -164,6 +164,120 @@ def test_installed_asr_measures_local_wav_repeats(
         assert all("npu_timing" not in item for item in payload["transcriptions"])
 
 
+@pytest.mark.parametrize("language", [None, "en"])
+def test_installed_asr_whisper_language_detection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, language: str | None
+) -> None:
+    import torch
+    from transformers.models.whisper.generation_whisper import WhisperGenerationMixin
+
+    class FakeWhisper(WhisperGenerationMixin):
+        device = torch.device("cpu")
+        decoder_calls = 0
+        detection_calls = 0
+
+        @contextmanager
+        def benchmark_npu_timing(self):
+            self.decoder_calls = 0
+            yield
+
+        def detect_language(self, **kwargs):
+            self.detection_calls += 1
+            self.decoder_calls += 1
+            return torch.tensor([2])
+
+        def get_benchmark_npu_timing(self):
+            return {
+                "encoder_npu_time_s": 0.125,
+                "encoder_npu_calls": 1,
+                "decoder_npu_time_s": self.decoder_calls * 0.125,
+                "decoder_npu_calls": self.decoder_calls,
+                "decoder_steps": 1,
+            }
+
+    class FakePipeline:
+        feature_extractor = SimpleNamespace(sampling_rate=8000, n_samples=240000)
+        type = "seq2seq_whisper"
+        model = FakeWhisper()
+
+        def __call__(self, audio_input, *, generate_kwargs):
+            config = SimpleNamespace(
+                is_multilingual=True,
+                lang_to_id={"<|en|>": 2},
+                task_to_id={"transcribe": 3, "translate": 4},
+                decoder_start_token_id=1,
+                return_timestamps=False,
+            )
+            assert generate_kwargs.get("num_beams") == 1
+            self.model._set_language_and_task(
+                generate_kwargs.get("language"), generate_kwargs.get("task"), None, config
+            )
+            tokens = self.model._retrieve_init_tokens(None, 1, config, SimpleNamespace(), 3000, {})
+            assert tokens.tolist() == ([[1, 2, 3]] if language is not None else [[1, 2]])
+            self.model.decoder_calls += 1
+            return {"text": "hello"}
+
+    pipe = FakePipeline()
+    monkeypatch.setattr(asr, "_load_asr_pipeline", lambda args: pipe)
+    clock = iter([0.0, 1.0])
+    monkeypatch.setattr(asr_benchmark, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
+    result_path = tmp_path / "asr.json"
+    wav = _wav(tmp_path / "speech.wav", frames=8)
+    argv = [
+        "transformers-mblt",
+        "asr",
+        "measure",
+        "--model",
+        "runtime",
+        "--audio",
+        str(wav),
+        "--warmup",
+        "0",
+        "--num-beams",
+        "1",
+        "--count-npu-time",
+        "--json",
+        str(result_path),
+    ]
+    if language is not None:
+        argv.extend(["--language", language, "--task", "transcribe"])
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+    payload = json.loads(result_path.read_text(encoding="utf-8"))
+    assert payload["language"] == language
+    assert payload["task"] == ("transcribe" if language is not None else None)
+    assert payload["num_beams"] == 1
+    assert pipe.model.detection_calls == int(language is None)
+    assert payload["npu_timing"]["decoder_npu_calls"] == 1 + int(language is None)
+    assert payload["transcriptions"][0]["npu_timing"]["decoder_npu_calls"] == 1 + int(language is None)
+
+
+def test_installed_asr_does_not_drop_unsupported_whisper_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from transformers.models.whisper.generation_whisper import WhisperGenerationMixin
+
+    class EnglishOnlyPipeline:
+        feature_extractor = SimpleNamespace(sampling_rate=8000)
+
+        def __call__(self, audio_input, *, generate_kwargs):
+            WhisperGenerationMixin._set_language_and_task(
+                generate_kwargs.get("language"),
+                generate_kwargs.get("task"),
+                None,
+                SimpleNamespace(is_multilingual=False),
+            )
+            return {"text": "hello"}
+
+    monkeypatch.setattr(asr, "_load_asr_pipeline", lambda args: EnglishOnlyPipeline())
+    wav = _wav(tmp_path / "speech.wav", frames=8)
+    args = build_parser().parse_args(
+        ["asr", "measure", "--model", "whisper.en", "--audio", str(wav), "--language", "en"]
+    )
+    with pytest.raises(SystemExit, match="English-only model"):
+        args._handler(args)
+
+
 @pytest.mark.parametrize("model_type", ["mobilint-qwen3_asr", "mobilint-lfm2_audio"])
 def test_installed_asr_loads_split_npu_options(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model_type: str

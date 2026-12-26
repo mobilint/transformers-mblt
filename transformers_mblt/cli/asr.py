@@ -49,6 +49,8 @@ def add_asr_parser(subparsers: argparse._SubParsersAction[argparse.ArgumentParse
         measure.add_argument(
             f"--{component}-core-mode", choices=CORE_MODE_CHOICES, help=f"override core mode for the {component}"
         )
+    measure.add_argument("--language", help="Whisper language code (omit to keep the model's default)")
+    measure.add_argument("--task", choices=("transcribe", "translate"), help="Whisper decoding task")
     measure.add_argument("--num-beams", type=parse_positive_int, help="beam count (defaults to the model setting)")
     measure.add_argument(
         "--warmup", type=_nonnegative_int, default=1, help="unmeasured passes over all WAVs (default: 1)"
@@ -162,7 +164,13 @@ def _load_wav(path: Path, target_rate: int) -> dict[str, Any]:
 
 
 def _cmd_measure(args: argparse.Namespace) -> int:
-    from ..utils.asr_benchmark import ASRNPUTiming, measure_asr_sample, resolve_pipeline_num_beams, summarize_asr_speed
+    from ..utils.asr_benchmark import (
+        ASRNPUTiming,
+        asr_language_task_generate_kwargs,
+        measure_asr_sample,
+        resolve_pipeline_num_beams,
+        summarize_asr_speed,
+    )
 
     if args.device is not None and args.device_map is not None:
         raise SystemExit("--device and --device-map are mutually exclusive")
@@ -175,7 +183,9 @@ def _cmd_measure(args: argparse.Namespace) -> int:
             for sample in samples:
                 if sample["audio"]["duration_s"] > max_audio_s:
                     raise ValueError(f"Split Whisper input into clips of at most {max_audio_s:g} s: {sample['id']}")
-        generate_kwargs = {"num_beams": args.num_beams} if args.num_beams is not None else {}
+        generate_kwargs: dict[str, Any] = asr_language_task_generate_kwargs(args.language, args.task)
+        if args.num_beams is not None:
+            generate_kwargs["num_beams"] = args.num_beams
         for _ in range(args.warmup):
             for sample in samples:
                 measure_asr_sample(pipe, sample, generate_kwargs)
@@ -192,6 +202,8 @@ def _cmd_measure(args: argparse.Namespace) -> int:
         speed = render_run_json(SECTION_ASR_MEASURE, summarize_asr_speed(timings))
         totals = ASRNPUTiming.sum_samples(timings)
         npu_timing = None if totals is None else render_run_json(SECTION_ASR_NPU_TIMING, totals)
+        effective_generate_kwargs = timings[0].effective_generate_kwargs or {}
+        generation_config = getattr(pipe, "generation_config", None)
         payload = {
             "schema_version": 1,
             "model": args.model,
@@ -199,7 +211,9 @@ def _cmd_measure(args: argparse.Namespace) -> int:
             "warmup": args.warmup,
             "repeat": args.repeat,
             "num_transcriptions": len(timings),
-            "num_beams": args.num_beams if args.num_beams is not None else resolve_pipeline_num_beams(pipe),
+            "language": effective_generate_kwargs.get("language", getattr(generation_config, "language", None)),
+            "task": effective_generate_kwargs.get("task", getattr(generation_config, "task", None)),
+            "num_beams": effective_generate_kwargs.get("num_beams", resolve_pipeline_num_beams(pipe)),
             **speed,
             "transcriptions": transcriptions,
         }

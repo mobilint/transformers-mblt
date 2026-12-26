@@ -85,7 +85,12 @@ from benchmark.transformers.benchmark_target_utils import (
 from benchmark.transformers.benchmark_target_utils import revision_exists as _revision_exists_shared
 from benchmark.transformers.benchmark_target_utils import select_revision as _select_revision_shared
 from transformers_mblt.cli.tps_table import SECTION_ASR_NPU_TIMING, render_run_json
-from transformers_mblt.utils.asr_benchmark import ASRNPUTiming, asr_pipeline_call_kwargs, measure_asr_sample
+from transformers_mblt.utils.asr_benchmark import (
+    ASRNPUTiming,
+    asr_language_task_generate_kwargs,
+    asr_pipeline_call_kwargs,
+    measure_asr_sample,
+)
 from transformers_mblt.utils.asr_benchmark import asr_pipeline_inputs as _asr_pipeline_inputs_shared
 from transformers_mblt.utils.asr_benchmark import (  # noqa: F401
     configure_pipeline_num_beams_from_model as _configure_pipeline_num_beams_from_model,
@@ -288,12 +293,9 @@ def _apply_asr_core_mode_model_kwargs(
 
 
 def _optional_generate_kwargs_for_model(args: argparse.Namespace, model_id: str) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {}
-    if args.task and _is_whisper_like_model(model_id):
-        kwargs["task"] = args.task
-    if args.language and _is_whisper_like_model(model_id):
-        kwargs["language"] = args.language
-    return kwargs
+    if not _is_whisper_like_model(model_id):
+        return {}
+    return asr_language_task_generate_kwargs(args.language or None, args.task or None)
 
 
 def _asr_pipeline_call_kwargs(generate_kwargs: Mapping[str, Any]) -> dict[str, Any]:

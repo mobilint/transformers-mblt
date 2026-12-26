@@ -327,6 +327,11 @@ def measure_asr_sample(
     return timing
 
 
+def asr_language_task_generate_kwargs(language: str | None, task: str | None) -> dict[str, str]:
+    """Forward only explicit decoding hints, preserving pipeline defaults otherwise."""
+    return {key: value for key, value in (("language", language), ("task", task)) if value is not None}
+
+
 def asr_pipeline_call_kwargs(generate_kwargs: Mapping[str, Any]) -> dict[str, Any]:
     return {"generate_kwargs": dict(generate_kwargs)} if generate_kwargs else {}
 

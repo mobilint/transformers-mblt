@@ -1199,13 +1199,19 @@ at most as long as the feature extractor's window (usually 30 seconds).
 ```bash
 transformers-mblt asr measure --model ./whisper-runtime --audio first.wav second.wav \
   --warmup 1 --repeat 3 --encoder-core-mode single --decoder-core-mode global8 --dev-no 0 \
-  --count-npu-time --json asr.json
+  --language en --task transcribe --num-beams 1 --count-npu-time --json asr.json
 ```
 
 Each pass transcribes every file once, in order. Model loading, WAV decoding/resampling, and warmup
 are outside the measured intervals. The table and JSON report the summed audio duration
 (`total_audio_s`), summed transcription wall time (`total_wall_time_s`), `rtf` (wall / audio),
 `rtfx` (audio / wall), and the latency of each transcription (`transcriptions[].latency_s`).
+
+On multilingual Whisper, set `--language` (for example `en`) to avoid automatic language detection,
+and `--task transcribe` or `--task translate` to select decoding. Omitting them preserves the model's
+behavior. The JSON records `language`, `task`, and `num_beams`; a `null` language or task means no
+explicit setting was applied, not a detected language. English-only Whisper models reject these
+language/task overrides.
 
 With Mobilint Whisper and `--count-npu-time`, the JSON includes `npu_timing` for the run and for each
 transcription. `encoder_npu_time_s` and `decoder_npu_time_s` time blocking MXQ calls; `host_time_s`
