@@ -358,6 +358,8 @@ python -m benchmark.transformers.benchmark_automatic_speech_recognition_models \
 
 Read `asr.npu_timing` in the per-target JSON (sums across measured samples), or the same fields
 in `combined.csv` and `combined.md`. `--save-samples` adds `samples[].npu_timing`.
+The total NPU, encoder, decoder, and host time shares are fractions of the wall time at the same
+scope; they are `null` in JSON and blank in the combined tables when wall time is zero.
 The host time is wall time minus the two MXQ inference times, not CPU utilization. The timers
 surround blocking runtime calls (including runtime overhead inside `infer`). `decoder_steps`
 counts generation iterations, not beams, batch items, or physical calls. `decoder_npu_calls`

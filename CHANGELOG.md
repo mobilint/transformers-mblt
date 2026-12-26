@@ -4,6 +4,8 @@
 
 ### Added
 
+- Report total NPU, encoder, decoder, and host shares of Whisper wall time in ASR benchmark output.
+
 - Add `transformers-mblt asr measure` for local WAV latency, RTF and RTFx with optional JSON output and
   opt-in Whisper encoder/decoder NPU timing. The dataset ASR benchmark shares the measurement implementation.
 

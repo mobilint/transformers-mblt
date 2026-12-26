@@ -63,6 +63,7 @@ class TpsRow:
     llm_prefix: bool = False
     sweep_suffix: bool = False
     spec_decode_only: bool = False
+    keep_null_in_run_json: bool = False
     from_run: Optional[Extractor] = None
     from_aggregate: Optional[Extractor] = None
     from_runs_for_summary: Optional[RunsExtractor] = None
@@ -191,6 +192,7 @@ def _row(
     device_metric: bool = False,
     llm_prefix: bool = False,
     sweep_suffix: bool = False,
+    keep_null_in_run_json: bool = False,
     from_run: Optional[Extractor] = None,
     from_aggregate: Optional[Extractor] = None,
     from_runs_for_summary: Optional[RunsExtractor] = None,
@@ -203,6 +205,7 @@ def _row(
         device_metric=device_metric,
         llm_prefix=llm_prefix,
         sweep_suffix=sweep_suffix,
+        keep_null_in_run_json=keep_null_in_run_json,
         from_run=from_run,
         from_aggregate=from_aggregate,
         from_runs_for_summary=from_runs_for_summary,
@@ -614,6 +617,10 @@ TPS_TABLE_SPEC: list[TpsRow] = [
             ("encoder_to_decoder_npu_time_ratio", "ratio"),
             ("decoder_npu_time_per_step_s", "s/step"),
         )
+    ),
+    *(
+        _row(key, key, "ratio", (SECTION_ASR_NPU_TIMING,), from_run=_direct_attr(key), keep_null_in_run_json=True)
+        for key in ("npu_time_share", "encoder_npu_time_share", "decoder_npu_time_share", "host_time_share")
     ),
     # --- Vision throughput/latency (VLM measure + VLM sweep vision) ---
     _row(
@@ -1072,7 +1079,7 @@ def render_summary_json_from_runs(
 def render_run_json(section: str, run: Any, *, is_speculative: bool = False) -> dict[str, Any]:
     """Build a per-run canonical projection for ``run``.
 
-    Missing/None extractions are skipped, matching the CLI table gating.
+    Missing/None extractions are skipped unless the row explicitly emits null.
     Sweep-curve rows surface with bare names (no ``_last`` suffix) — that
     suffix is reserved for summary scalars.
     """
@@ -1081,7 +1088,7 @@ def render_run_json(section: str, run: Any, *, is_speculative: bool = False) -> 
         if row.from_run is None:
             continue
         value = row.from_run(run)
-        if value is None:
+        if value is None and not row.keep_null_in_run_json:
             continue
         # Skip empty curves too: they carry no information and mirror the
         # CLI table skipping rows with no data.

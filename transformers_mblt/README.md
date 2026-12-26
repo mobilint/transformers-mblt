@@ -1211,8 +1211,12 @@ With Mobilint Whisper and `--count-npu-time`, the JSON includes `npu_timing` for
 transcription. `encoder_npu_time_s` and `decoder_npu_time_s` time blocking MXQ calls; `host_time_s`
 is the remaining elapsed time, not CPU utilization. Actual MXQ calls (`encoder_npu_calls` and
 `decoder_npu_calls`) are distinct from logical generation iterations (`decoder_steps`). The JSON also
-reports `encoder_to_decoder_npu_time_ratio` and `decoder_npu_time_per_step_s` when defined. The
-option is off by default and does not affect regular pipeline or `generate()` calls.
+reports `encoder_to_decoder_npu_time_ratio` and `decoder_npu_time_per_step_s` when defined.
+`npu_time_share` is combined NPU time divided by wall time. `encoder_npu_time_share`,
+`decoder_npu_time_share`, and `host_time_share` divide the same wall time and sum to 1 (up to rounding).
+For each transcription the denominator is `latency_s`; for the run it is `total_wall_time_s`.
+The JSON uses fractions (0.2 means 20%) and reports `null` for these four fields if wall time is zero.
+The option is off by default and does not affect regular pipeline or `generate()` calls.
 
 Use `transformers-mblt asr measure --help` for Hub revision, pipeline device/dtype, and NPU core options.
 

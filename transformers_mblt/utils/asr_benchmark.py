@@ -21,8 +21,31 @@ class ASRNPUTiming:
     total_wall_time_s: float
 
     @property
+    def _npu_time_s(self) -> float:
+        return self.encoder_npu_time_s + self.decoder_npu_time_s
+
+    @property
     def host_time_s(self) -> float:
-        return self.total_wall_time_s - (self.encoder_npu_time_s + self.decoder_npu_time_s)
+        return self.total_wall_time_s - self._npu_time_s
+
+    def _wall_time_share(self, component_time_s: float) -> float | None:
+        return component_time_s / self.total_wall_time_s if self.total_wall_time_s else None
+
+    @property
+    def npu_time_share(self) -> float | None:
+        return self._wall_time_share(self._npu_time_s)
+
+    @property
+    def encoder_npu_time_share(self) -> float | None:
+        return self._wall_time_share(self.encoder_npu_time_s)
+
+    @property
+    def decoder_npu_time_share(self) -> float | None:
+        return self._wall_time_share(self.decoder_npu_time_s)
+
+    @property
+    def host_time_share(self) -> float | None:
+        return self._wall_time_share(self.host_time_s)
 
     @property
     def encoder_to_decoder_npu_time_ratio(self) -> float | None:

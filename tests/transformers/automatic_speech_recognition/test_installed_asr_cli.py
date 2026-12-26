@@ -29,9 +29,13 @@ def test_installed_asr_rejects_negative_counts(flag: str) -> None:
     assert exc.value.code == 2
 
 
-@pytest.mark.parametrize("count_npu_time", [False, True])
+@pytest.mark.parametrize(("count_npu_time", "latency_s"), [(False, 1.25), (True, 1.25), (True, 0.0)])
 def test_installed_asr_measures_local_wav_repeats(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], count_npu_time: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    count_npu_time: bool,
+    latency_s: float,
 ) -> None:
     audio = [_wav(tmp_path / "first.wav", frames=8000), _wav(tmp_path / "second.wav", frames=16000)]
     result_path = tmp_path / "nested" / "asr.json"
@@ -51,9 +55,9 @@ def test_installed_asr_measures_local_wav_repeats(
 
         def get_benchmark_npu_timing(self) -> dict[str, int | float]:
             return {
-                "encoder_npu_time_s": 0.0625,
+                "encoder_npu_time_s": 0.0625 if latency_s else 0.0,
                 "encoder_npu_calls": 1,
-                "decoder_npu_time_s": 0.125,
+                "decoder_npu_time_s": 0.125 if latency_s else 0.0,
                 "decoder_npu_calls": 4,
                 "decoder_steps": 2,
             }
@@ -81,7 +85,7 @@ def test_installed_asr_measures_local_wav_repeats(
         return pipe
 
     monkeypatch.setattr(asr, "_load_asr_pipeline", load_pipeline)
-    clock = (index + elapsed for index, elapsed in enumerate([0, 0.25] * 6))
+    clock = (index + elapsed for index in range(6) for elapsed in (0.0, latency_s))
     monkeypatch.setattr(asr_benchmark, "time", SimpleNamespace(perf_counter=lambda: next(clock)))
     argv = [
         "transformers-mblt",
@@ -118,15 +122,21 @@ def test_installed_asr_measures_local_wav_repeats(
     assert pipe.model.timing_scopes == (4 if count_npu_time else 0)
     assert payload["num_transcriptions"] == 4
     assert payload["total_audio_s"] == 6.0
-    assert payload["total_wall_time_s"] == 5.0
-    assert payload["rtfx"] == pytest.approx(1.2)
-    assert payload["rtf"] == pytest.approx(1 / 1.2)
-    assert [item["latency_s"] for item in payload["transcriptions"]] == [1.25] * 4
+    assert payload["total_wall_time_s"] == 4 * latency_s
+    assert payload["rtfx"] == pytest.approx(1.2 if latency_s else 0.0)
+    assert payload["rtf"] == pytest.approx(1 / 1.2 if latency_s else 0.0)
+    assert [item["latency_s"] for item in payload["transcriptions"]] == [latency_s] * 4
     assert [item["repeat"] for item in payload["transcriptions"]] == [1, 1, 2, 2]
     printed = capsys.readouterr().out
     assert "rtfx" in printed and "second.wav" in printed
-    if count_npu_time:
-        assert "decoder_steps" in printed
+    shares = {
+        "npu_time_share": 0.15,
+        "encoder_npu_time_share": 0.05,
+        "decoder_npu_time_share": 0.1,
+        "host_time_share": 0.85,
+    }
+    if count_npu_time and latency_s:
+        assert "decoder_steps" in printed and "15.00%" in printed
         assert payload["npu_timing"] == {
             "encoder_npu_time_s": 0.25,
             "encoder_npu_calls": 4,
@@ -137,10 +147,19 @@ def test_installed_asr_measures_local_wav_repeats(
             "host_time_s": 4.25,
             "encoder_to_decoder_npu_time_ratio": 0.5,
             "decoder_npu_time_per_step_s": 0.0625,
+            **shares,
         }
+        for item in [payload, *payload["transcriptions"]]:
+            timing = item["npu_timing"]
+            assert {key: timing[key] for key in shares} == shares
+            assert sum(timing[key] for key in shares if key != "npu_time_share") == pytest.approx(1)
         assert payload["transcriptions"][0]["npu_timing"]["host_time_s"] == 1.0625
+    elif count_npu_time:
+        assert "NPU share" in printed and "n/a" in printed
+        for item in [payload, *payload["transcriptions"]]:
+            assert all(item["npu_timing"][key] is None for key in shares)
     else:
-        assert "decoder_steps" not in printed
+        assert "decoder_steps" not in printed and "NPU share" not in printed
         assert "npu_timing" not in payload
         assert all("npu_timing" not in item for item in payload["transcriptions"])
 

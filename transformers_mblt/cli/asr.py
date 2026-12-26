@@ -216,14 +216,18 @@ def _cmd_measure(args: argparse.Namespace) -> int:
         _print_metrics(npu_timing, SECTION_ASR_NPU_TIMING)
     elif args.count_npu_time:
         print("NPU timing unavailable: this pipeline is not a Mobilint Whisper model.")
-    print("\n  Repeat    Latency (s)  Audio")
+    share_column = "  NPU share" if npu_timing is not None else ""
+    print(f"\n  Repeat    Latency (s){share_column}  Audio")
     for row in transcriptions:
-        print(f"{row['repeat']:>8}  {row['latency_s']:>13.6f}  {row['audio']}")
+        share = row.get("npu_timing", {}).get("npu_time_share")
+        displayed_share = f"{share:9.2%}" if share is not None else f"{'n/a':>9}"
+        share_cell = f"  {displayed_share}" if npu_timing is not None else ""
+        print(f"{row['repeat']:>8}  {row['latency_s']:>13.6f}{share_cell}  {row['audio']}")
     return 0
 
 
 def _print_metrics(metrics: dict[str, Any], section: str) -> None:
     units = render_units(section)
     for key, value in metrics.items():
-        display = f"{value:.6f}" if isinstance(value, float) else str(value)
+        display = f"{value:.6f}" if isinstance(value, float) else str(value) if value is not None else "n/a"
         print(f"{key:<36} {display:>14}  {units[key]}")
